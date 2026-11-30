@@ -1,0 +1,72 @@
+# Dependencies
+node_modules/
+package-lock.json
+
+# Environment variables & secrets
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Expo & React Native
+.expo/
+.expo-shared/
+web-build/
+dist/
+
+# Logs
+# Private persistent tenant support conversations
+server/data/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Keep the mobile SDK upgrade reproducible.
+!mobileapp/package-lock.json
+!server/package-lock.json
+!webapp/package-lock.json
+!**/.env.example
+.vercel/
+node_modules-move-remainder/
+
+.netlify/
+# Desktop dependency lockfile
+!desktopapp/package-lock.json
+
+# Temporary files
+*.tmp
+*.log
+mobileapp/app.json.*
+
+# Generated installers
+*.apk
+*.aab
+*.exe
+*.msi
+
+# Private keys and signing materials
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.key
+
+# Test artifacts
+coverage/
+playwright-report/
+test-results/
+
+# Generated QA evidence stays local
+/qa/*.png
+/qa/*.json
+/qa/recurring-regression.txt
+/qa/full-system-audit/evidence/
+/qa/full-system-audit/TEST_CASES.csv
+/qa/full-system-audit/TEST_RESULTS.csv

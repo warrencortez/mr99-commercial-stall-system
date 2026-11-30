@@ -1,0 +1,62 @@
+{
+  "name": "mr99-desktop",
+  "productName": "MR99 Commercial Stall Management System",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MR99 administrator application for Windows",
+  "main": "main.js",
+  "scripts": {
+    "build:frontend": "node scripts/build-frontend.js",
+    "dev": "npm run build:frontend && electron .",
+    "package:win": "npm run build:frontend && electron-builder --win dir --x64 --publish never",
+    "build:win": "npm run build:frontend && electron-builder --win nsis --x64 --publish never",
+    "test": "node --test test/*.test.js"
+  },
+  "build": {
+    "appId": "com.mr99.stallmanagement",
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "settings.js",
+      "protocol.js",
+      "assets/**",
+      "renderer/**"
+    ],
+    "win": {
+      "icon": "assets/mr99.ico",
+      "signExecutable": false
+    },
+    "nsis": {
+      "artifactName": "MR99-Commercial-Stall-Setup-${version}.${ext}",
+      "script": "scripts/installer.nsi",
+      "differentialPackage": false,
+      "useZip": true,
+      "installerLanguages": [
+        "en_US"
+      ],
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "MR99 Commercial Stall Management System",
+      "installerIcon": "assets/mr99.ico",
+      "uninstallerIcon": "assets/mr99.ico"
+    }
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "minimatch@>=7.0.0 <11.0.1": "11.0.9"
+    },
+    "@electron/universal": {
+      "minimatch@>=7.0.0 <11.0.1": "11.0.9"
+    }
+  }
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+renderer/
+runtime.json
+.env*
+!.env.example
+*.exe
+*.log
+!package-lock.json

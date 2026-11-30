@@ -1,0 +1,28 @@
+@media print {
+    body:has(.otc-receipt-paper) *:not(.otc-receipt-paper, .otc-receipt-paper *, :has(.otc-receipt-paper)) {
+        display: none !important;
+    }
+
+    body:has(.otc-receipt-paper),
+    body *:has(.otc-receipt-paper) {
+        background: white !important;
+        backdrop-filter: none !important;
+        box-shadow: none !important;
+        display: block !important;
+        position: static !important;
+        width: auto !important;
+        max-width: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        height: auto !important;
+        min-height: 0 !important;
+        max-height: none !important;
+        overflow: visible !important;
+    }
+
+    .otc-receipt-paper {
+        max-width: 170mm;
+        margin: 0 auto !important;
+        break-inside: avoid;
+    }
+}
