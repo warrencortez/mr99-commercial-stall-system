@@ -13,12 +13,12 @@ function compile(file, mocks, setInterval = () => 1) {
     const module = { exports: {} };
     vm.runInNewContext(code, { module, exports: module.exports, require: name => {
         if (!(name in mocks)) throw new Error('Missing mock: ' + name); return mocks[name];
-    }, console, setInterval, clearInterval() {}, __DEV__: true, process });
+    }, console, URL, AbortController, setInterval, clearInterval() {}, __DEV__: true, process });
     return module.exports;
 }
 const theme = compile('styles/theme.js', {}).theme;
 const flush = () => new Promise(resolve => setImmediate(resolve));
-async function mountBilling({ offline = false, cancel = false, onlineReady = true, paymentReturn = null, cashReceiptId, otcError = false, getPayments } = {}) {
+async function mountBilling({ offline = false, cancel = false, onlineReady = true, paymentReturn = null, cashReceiptId, otcError = false, getPayments, getLeases = () => [], rentalId, getDocuments } = {}) {
     const state = [], effects = [], calls = [], alerts = [];
     let cursor = 0, initial = true;
     const React = { createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
@@ -30,7 +30,7 @@ async function mountBilling({ offline = false, cancel = false, onlineReady = tru
     if (cashReceiptId) payment = { ...payment, amount: 100, late_fee: 3, status: 'paid', payment_method: 'cash_office',
         reference_number: 'OTC-20261128-ABCDEF12', cash_received_cents: '50000', change_given_cents: '39700' };
     const api = {
-        get: async route => { if (offline && route === '/payments') throw new Error('offline'); return { data: { success: true, data: route === '/payments/online-status' ? {ready:onlineReady,message:onlineReady?'':'Online payments are not available yet. Please pay at the HOA office.'} : route === '/payments' ? (getPayments ? getPayments() : [payment]) : route === '/payments/invoice' ? payment : [] } }; },
+        get: async route => { if (getDocuments && route.includes('/contract-document')) { calls.push({ method: 'get', route }); return { data: {success: true,data: getDocuments(route)} }; } if (offline && route === '/payments') throw new Error('offline'); return { data: { success: true, data: route === '/payments/online-status' ? {ready:onlineReady,message:onlineReady?'':'Online payments are not available yet. Please pay at the HOA office.'} : route === '/payments' ? (getPayments ? getPayments() : [payment]) : route === '/payments/invoice' ? payment : route === '/tenants' ? getLeases() : [] } }; },
         patch: async (route, body) => { calls.push({ method: 'patch', route, body }); payment = { ...payment, status: 'pending_verification' }; return { data: { success: true, data: payment } }; },
         post: async (route, body) => { calls.push({ method: 'post', route, body });
             if (route.endsWith('/otc-request')) {
@@ -46,13 +46,13 @@ async function mountBilling({ offline = false, cancel = false, onlineReady = tru
     Object.assign(native, { AppState: { currentState: 'active' }, StyleSheet: { create: x => x }, Alert: { alert: (...args) => alerts.push(args) } });
     let poll;
     const Screen = compile('screens/billing/BillingScreen.js', { react: React, 'react-native': native,
-        'expo-web-browser': { openAuthSessionAsync: async () => ({ type: 'dismiss' }) }, '@expo/vector-icons': { Ionicons: 'Icon' },
+        'expo-web-browser': { openAuthSessionAsync: async () => ({ type: 'dismiss' }), openBrowserAsync: async url => calls.push({ method: 'open', url }) }, '@expo/vector-icons': { Ionicons: 'Icon' },
         '../../context/AuthContext': { useAuth: () => ({ user: { id: 'owner', email: 'owner@example.invalid' } }) },
         '../../config/api': api, '../../styles/theme': { theme }, '../../../assets/mr99-logo.png': 'mr99-logo',
         './OtcReferenceModal': { __esModule: true, default: 'OtcReferenceModal', billingDate: x => x || '—', peso: x => '₱' + Number(x || 0).toFixed(2) }
     }, callback => { poll = callback; }).default;
     const navigation = { setParams() {} };
-    const route = { params: { paymentReturn, cashReceiptId } };
+    const route = { params: { paymentReturn, cashReceiptId, rentalId } };
     const render = () => { cursor = 0; const tree = Screen({ navigation, route }); initial = false; return tree; };
     let tree = render(); effects.forEach(fn => fn()); await flush(); tree = render();
     const nodes = value => {
@@ -89,7 +89,7 @@ test('receipt modes use explicit paid database methods and preserve order and th
         .map(status => receipt(status, 'cash_office', status));
     const app = await mountBilling({ getPayments: () => [...paid, ...excluded] });
     assert.doesNotMatch(app.text(), /Payment Mode/);
-    assert.equal(app.list().data.length, excluded.length);
+    assert.deepEqual(Array.from(app.list().data, item => item.status), ['pending_verification']);
 
     await app.press(`Receipts (${paid.length})`);
     assert.match(app.text(), new RegExp(`Showing ${paid.length} of ${paid.length} receipts`));
@@ -104,6 +104,50 @@ test('receipt modes use explicit paid database methods and preserve order and th
     assert.match(app.text(), new RegExp(`Showing ${online.length} of ${paid.length} receipts`));
     assert.deepEqual(app.list().data.map(item => item.id), onlineMethods);
     assert.match(app.text(), new RegExp(`Receipts \\(${paid.length}\\)`));
+});
+
+test('stall and payment mode filters compose across active and historical rentals', async () => {
+    const rentals = [{ id: 'active', user_id: 'owner', stall_id: 'a', stall_number: 'A-1' },
+        { id: 'historic', user_id: 'owner', stall_id: 'b', stall_number: 'B-2', status: 'inactive' }];
+    const invoices = [
+        { ...receipt('one', 'cash_office'), tenant_id: 'active', stall_id: 'a' },
+        { ...receipt('two', 'paymongo_online'), tenant_id: 'historic', stall_id: 'b' },
+        { ...receipt('three', 'cash_office'), tenant_id: 'historic', stall_id: 'b' },
+        { ...receipt('four', null, 'unpaid'), tenant_id: 'historic', stall_id: 'b' }
+    ];
+    const app = await mountBilling({ getPayments: () => invoices, getLeases: () => rentals, rentalId: 'historic' });
+    assert.deepEqual(Array.from(app.list().data, item => item.id), ['four']);
+    await app.press('Receipts (3)');
+    assert.deepEqual(Array.from(app.list().data, item => item.id), ['two', 'three']);
+    await app.press('All Payment Modes');
+    await app.press('Online Payment');
+    await app.press('B-2');
+    await app.press('All Stalls');
+    await app.poll();
+    assert.deepEqual(Array.from(app.list().data, item => item.id), ['two']);
+    await app.press('My Lease');
+    assert.match(app.text(), /B-2/);
+});
+
+test('My Lease lists independent contract versions and fetches a fresh signed URL each time', async () => {
+    let link = 0;
+    const app = await mountBilling({
+        getLeases: () => [{ id: 'lease-a', user_id: 'owner', stall_id: 'stall-a', stall_number: 'A-01', rent_type: 'monthly' }],
+        getDocuments: route => route.endsWith('/contract-documents') ?
+            [{ id: 'v2', version: 2, is_current: true }, { id: 'v1', version: 1 }] :
+            { url: 'https://storage.example.invalid/fixture-' + ++link + '.pdf' }
+    });
+    await app.press('My Lease');
+    await app.press('Contract History');
+    assert.match(app.text(), /Version 2/);
+    await app.press('Version 1');
+    await app.press('Version 1');
+    await app.press('View Current Contract');
+    assert.deepEqual(app.calls.filter(call => call.method === 'get').map(call => call.route), [
+        '/tenants/lease-a/contract-documents', '/tenants/lease-a/contract-documents/v1',
+        '/tenants/lease-a/contract-documents/v1', '/tenants/lease-a/contract-document'
+    ]);
+    assert.equal(new Set(app.calls.filter(call => call.method === 'open').map(call => call.url)).size, 3);
 });
 
 test('receipt filter survives pull-to-refresh, active polling and switching tabs', async () => {
@@ -312,7 +356,7 @@ test('stored mobile sessions recover from malformed JSON and reject staff accoun
 test('dashboard Report Fix callback lands on the registered maintenance tab', () => {
     const state = []; let cursor = 0;
     const React = { createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
-        useState: value => [value, () => {}], useEffect() {}, useCallback: fn => fn };
+        useState: value => [value, () => {}], useEffect() {}, useCallback: fn => fn, useRef: value => ({ current: value }) };
     const native = Object.fromEntries(['View','Text','ScrollView','TouchableOpacity','RefreshControl','ActivityIndicator'].map(n => [n,n]));
     native.StyleSheet = { create: x => x };
     const Screen = compile('screens/dashboard/DashboardScreen.js', { react: React, 'react-native': native, '@react-navigation/native': { useFocusEffect() {} },
@@ -339,11 +383,11 @@ test('every literal mobile navigation target has a registered route', () => {
     scan(root); assert.deepEqual(failures,[]);
 });
 
-async function mountMaintenance({ offline=false, leased=true, getTickets=()=>[] }={}) {
+async function mountMaintenance({ offline=false, leased=true, getTickets=()=>[], getLeases }={}) {
     const state=[],effects=[],calls=[],alerts=[];let cursor=0,initial=true;
     const React={createElement:(type,props,...children)=>({type,props:props||{},children:children.flat(Infinity)}),useCallback:fn=>fn,useState:value=>{const i=cursor++;if(!(i in state))state[i]=value;return[state[i],value=>state[i]=typeof value==='function'?value(state[i]):value];},useEffect:fn=>{if(initial)effects.push(fn);}};
     const native=Object.fromEntries(['View','Text','FlatList','TouchableOpacity','TextInput','Modal','ActivityIndicator','KeyboardAvoidingView','ScrollView'].map(x=>[x,x]));Object.assign(native,{StyleSheet:{create:x=>x},Alert:{alert:(...a)=>alerts.push(a)}});
-    const api={get:async route=>{if(offline)throw Error('offline');return {data:{success:true,data:route==='/maintenance'?getTickets():route==='/tenants'&&leased?[{id:'lease',user_id:'owner',status:'active',stall_id:'stall',stall_number:'A-101'}]:[]}};},post:async(route,body)=>{calls.push({route,body});return {data:{success:true}};}};
+    const api={get:async route=>{if(offline)throw Error('offline');return {data:{success:true,data:route==='/maintenance'?getTickets():route==='/tenants'&&leased?(getLeases ? getLeases() : [{id:'lease',user_id:'owner',status:'active',stall_id:'stall',stall_number:'A-101'}]):[]}};},post:async(route,body)=>{calls.push({route,body});return {data:{success:true}};}};
     let poll;
     const Screen=compile('screens/maintenance/MaintenanceScreen.js',{react:React,'react-native':native,'@react-navigation/native':{useFocusEffect:fn=>{if(initial)effects.push(fn);}},'@react-native-async-storage/async-storage':{getItem:async()=>null,setItem:async()=>{}},'@expo/vector-icons':{Ionicons:'Icon'},'../../context/AuthContext':{useAuth:()=>({user:{id:'owner'}})},'../../config/api':api,'../../styles/theme':{theme}}, callback => { poll = callback; }).default;
     const render=()=>{cursor=0;const tree=Screen({navigation:{navigate(){}},route:{}});initial=false;return tree;};let tree=render();effects.forEach(fn=>fn());await flush();tree=render();
@@ -376,4 +420,65 @@ test('Fix Hub refreshes an open maintenance ticket after the status changes', as
     await screen.poll();
     assert.match(screen.detailText(), /Status: COMPLETED/);
     assert.match(screen.detailText(), /Latch replaced/);
+});
+
+test('Fix Hub requires a stall choice for multiple rentals and sends the exact lease ID', async () => {
+    const rentals = ['A-101', 'B-202'].map((stall_number, index) => ({
+        id: 'lease-' + index, user_id: 'owner', status: 'active', stall_id: 'stall-' + index, stall_number
+    }));
+    const screen = await mountMaintenance({ getLeases: () => rentals });
+    await screen.press('Report Issue');
+    screen.enter('Front shutter', 'Broken lock');
+    screen.enter('Describe', 'Door lock needs repair');
+    await screen.press('Submit Ticket');
+    assert.equal(screen.calls.length, 0);
+    assert.equal(screen.alerts.at(-1)[0], 'Select a Stall');
+    await screen.press('B-202');
+    await screen.press('Submit Ticket');
+    assert.equal(screen.calls[0].body.tenant_id, 'lease-1');
+    assert.equal(screen.calls[0].body.stall_id, 'stall-1');
+});
+
+test('Home renders all active owned leases and swipe or pay actions preserve the selected rental', async () => {
+    const state = [], focus = [], calls = [];
+    let cursor = 0, initial = true;
+    const React = { createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
+        Fragment: 'Fragment', useCallback: fn => fn, useEffect() {},
+        useState: value => { const i = cursor++; if (!(i in state)) state[i] = value; return [state[i], next => state[i] = typeof next === 'function' ? next(state[i]) : next]; },
+        useRef: value => { const i = cursor++; if (!(i in state)) state[i] = { current: value }; return state[i]; } };
+    const native = Object.fromEntries(['View','Text','ScrollView','TouchableOpacity','RefreshControl','ActivityIndicator'].map(name => [name,name]));
+    native.StyleSheet = { create: styles => styles };
+    const leases = [1, 2, 3, 4, 5].map(id => ({ id, user_id: id === 5 ? 'foreign' : 'owner', status: id === 4 ? 'inactive' : 'active',
+        stall_id: 'stall-' + id, stall_number: 'S-' + id, rent_type: id === 2 ? 'daily' : 'monthly', agreed_rent: 100 * id }));
+    const api = { get: async (route, config) => ({ data: { success: true, data: route === '/tenants' ? leases : route === '/payments/my-summary' ?
+        { month: config.params.month, total_paid_cents: 250000, outstanding_cents: 10000, monthly_paid_cents: 50000, paid_count: 2, monthly_paid_count: 1, stalls: [] } : [] } }) };
+    const Screen = compile('screens/dashboard/DashboardScreen.js', { react: React, 'react-native': native,
+        '@react-navigation/native': { useFocusEffect: fn => { if (initial) focus.push(fn); } }, '@expo/vector-icons': { Ionicons: 'Icon' },
+        '../../context/AuthContext': { useAuth: () => ({ user: { id: 'owner' } }) }, '../../context/NotificationContext': { useNotifications: () => ({ unreadCount: 0, fetchNotifications() {} }) },
+        '../../config/api': api, '../../styles/theme': { theme } }).default;
+    const render = () => { cursor = 0; const tree = Screen({ navigation: { navigate: (...args) => calls.push(args) } }); initial = false; return tree; };
+    const nodes = node => node && typeof node === 'object' ? [node, ...node.children.flatMap(nodes)] : [];
+    const text = node => ['string','number'].includes(typeof node) ? String(node) : (node?.children || []).map(text).join('');
+    render(); const cleanup = focus[0](); await flush(); let tree = render();
+    assert.match(text(tree), /My Rented Stalls \(3\)/);
+    assert.match(text(tree), /Stall: S-2/);
+    assert.doesNotMatch(text(tree), /Stall: S-[45]/);
+    nodes(tree).find(node => node.props.onLayout).props.onLayout({ nativeEvent: { layout: { width: 320 } } });
+    tree = render();
+    nodes(tree).find(node => node.props.pagingEnabled).props.onMomentumScrollEnd({ nativeEvent: { contentOffset: { x: 320 } } });
+    tree = render(); assert.match(text(tree), /2 of 3/);
+    const pay = nodes(tree).filter(node => node.type === 'TouchableOpacity' && text(node) === 'Pay Online');
+    pay[1].props.onPress();
+    assert.equal(calls.at(-1)[0], 'Billing'); assert.equal(calls.at(-1)[1].rentalId, 2);
+    cleanup();
+});
+
+test('billing, recovery and lease notifications route to the exact record', () => {
+    const { notificationDestination } = compile('utils/notificationDestination.js', {});
+    const id = '11111111-1111-4111-8111-111111111111';
+    assert.equal(notificationDestination({ type: 'rent_due', link: '/payments?payment_id=' + id }).params.billingInvoiceId, id);
+    assert.equal(notificationDestination({ type: 'payment_success', link: '/payments?payment_id=' + id }).params.paymentReceiptId, id);
+    assert.equal(notificationDestination({ type: 'maintenance_update', link: '/maintenance?ticket_id=' + id }).params.highlightTicketId, id);
+    assert.equal(notificationDestination({ type: 'rent_due', link: '/payments?rental_id=' + id }).params.showLeases, true);
+    assert.equal(notificationDestination({ type: 'rent_due', link: '/payments?rental_id=' + id + '&view=bills' }).params.showLeases, false);
 });

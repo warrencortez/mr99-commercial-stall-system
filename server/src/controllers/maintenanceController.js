@@ -2,6 +2,7 @@ const Maintenance = require('../models/Maintenance');
 const Tenant = require('../models/Tenant');
 const Notification = require('../models/Notification');
 const { pool } = require('../config/database');
+const { todayManila, dateOnly } = require('../services/billingCalendar');
 const uploadStorage = require('../services/uploadStorage');
 
 /**
@@ -14,7 +15,7 @@ const getAllRequests = async (req, res) => {
 
         let requests;
         if (req.userRole === 'tenant') {
-            const leases = (await Tenant.findAll()).filter(t => t.user_id === req.userId);
+            const leases = await Tenant.findAll({ user_id: req.userId });
             const ids = new Set(leases.map(t => t.id));
             if (!ids.size) return res.json({ success: true, data: [], count: 0 });
             requests = (await Maintenance.findAll({ status, category, priority, stall_id })).filter(r => ids.has(r.tenant_id));
@@ -76,7 +77,7 @@ const getRequestById = async (req, res) => {
  */
 const createRequest = async (req, res) => {
     try {
-        const { title, description, category, priority, stall_id } = req.body || {};
+        const { title, description, category, priority, stall_id, tenant_id } = req.body || {};
 
         if (typeof title !== 'string' || !title.trim() || typeof description !== 'string' || !description.trim()) {
             return res.status(400).json({
@@ -92,8 +93,14 @@ const createRequest = async (req, res) => {
         let stallId = stall_id;
 
         if (req.userRole === 'tenant') {
-            const leases = (await Tenant.findAll()).filter(t => t.user_id === req.userId && t.status === 'active' && t.stall_id);
-            const tenant = leases.find(t => !stallId || t.stall_id === stallId);
+            const today = todayManila();
+            const leases = (await Tenant.findAll({ user_id: req.userId, status: 'active' })).filter(lease =>
+                lease.stall_id && (!lease.contract_start || dateOnly(lease.contract_start) <= today) &&
+                (!lease.contract_end || dateOnly(lease.contract_end) >= today));
+            if (!stallId && !tenant_id && leases.length > 1) {
+                return res.status(400).json({ success: false, message: 'Select the affected rented stall.' });
+            }
+            const tenant = leases.find(t => (!stallId || t.stall_id === stallId) && (!tenant_id || t.id === tenant_id));
             if (!tenant) return res.status(403).json({ success: false, message: 'An active lease for this stall is required.' });
             tenantId = tenant.id;
             stallId = tenant.stall_id;
@@ -174,10 +181,15 @@ const updateStatus = async (req, res) => {
         const { status, assigned_to, resolution_notes } = req.body;
         if (status !== undefined && !['pending','in_progress','completed','cancelled'].includes(status)) return res.status(400).json({ success:false, message:'Invalid maintenance status.' });
 
-        const updated = await Maintenance.updateStatus(id, {
-            status,
-            assigned_to,
-            resolution_notes
+        const { updated, changed } = await pool.withTransaction(async db => {
+            await db.query('SELECT id FROM maintenance_requests WHERE id = $1 FOR UPDATE', [id]);
+            const previous = await Maintenance.findById(id);
+            if (!previous) return {};
+            const changed = (status !== undefined && status !== previous.status) ||
+                (assigned_to !== undefined && assigned_to !== previous.assigned_to) ||
+                (resolution_notes !== undefined && resolution_notes !== previous.resolution_notes);
+            const updated = await Maintenance.updateStatus(id, { status, assigned_to, resolution_notes });
+            return { updated, changed };
         });
         if (!updated) {
             return res.status(404).json({
@@ -189,7 +201,7 @@ const updateStatus = async (req, res) => {
         try {
             // Use the same account ownership check as the ticket read endpoint.
             const tenant = await Tenant.findById(updated.tenant_id);
-            if (tenant?.user_id) {
+            if (tenant?.user_id && changed) {
                 const isCompleted = updated.status === 'completed';
                 const notifTitle = isCompleted
                     ? 'Maintenance Completed! 🛠️✅'
@@ -204,9 +216,9 @@ const updateStatus = async (req, res) => {
                 await Notification.create({
                     user_id: tenant.user_id,
                     title: notifTitle,
-                    message: notifMessage.trim(),
+                    message: (tenant.stall_number ? 'Stall ' + tenant.stall_number + ': ' : '') + notifMessage.trim(),
                     type: 'maintenance_update',
-                    link: '/maintenance'
+                    link: '/maintenance?ticket_id=' + updated.id
                 });
             }
         } catch (notifErr) {

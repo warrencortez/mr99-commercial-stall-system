@@ -50,6 +50,16 @@ class Payment {
         return result.rows[0].id;
     }
 
+    static async createCustomBill({ tenant_id, stall_id, amount, due_date, description }, actor, db) {
+        const id = require('node:crypto').randomUUID();
+        const classified = await db.query(`INSERT INTO public.rental_custom_bills(payment_id,source,authorized_by)
+            VALUES($1,'authorized_create',$2) RETURNING payment_id`, [id, actor]);
+        if (classified.rowCount !== 1) throw Object.assign(new Error('Custom billing requires the configured database.'), { status: 409 });
+        await db.query(`INSERT INTO public.payments(id,tenant_id,stall_id,amount,due_date,status,description,late_fee)
+            VALUES($1,$2,$3,$4,$5,'unpaid',$6,0)`, [id, tenant_id, stall_id, amount, due_date, description?.trim() || 'Custom tenant fee']);
+        return id;
+    }
+
     /**
      * Get all payments with filters
      */
@@ -323,7 +333,7 @@ class Payment {
     }
 
     static async recordOfficePayment(id, amount, receipt, adminId, options = {}) {
-        return pool.withTransaction(async client => {
+        const settle = async client => {
             await client.query('SELECT id FROM payments WHERE id = $1 FOR UPDATE', [id]);
             const payment = await Payment.findById(id);
             const fail = (status, message, code) => { throw Object.assign(new Error(message), { status, code }); };
@@ -361,7 +371,8 @@ class Payment {
                 WHERE id = $5 AND status IN ('unpaid','overdue') RETURNING *`, [receipt, adminId, tender, tender - total, id]);
             if (!settled.rowCount) fail(409, 'This invoice is no longer available for cash settlement.');
             return Payment.findById(id);
-        });
+        };
+        return options.transaction ? settle(options.transaction) : pool.withTransaction(settle);
     }
 
     /**
@@ -448,20 +459,20 @@ static async getTenantMonthlySummary(tenantId, month, year) {
     /**
      * Apply late fees automatically to overdue bills
      */
-    static async applyLateFees() {
+    static async applyLateFees(day = require('../services/billingCalendar').todayManila(), { scheduledOnly = false } = {}) {
         const result = await pool.query(`
             UPDATE payments 
             SET late_fee = CASE 
-                WHEN (CURRENT_DATE - due_date) <= 15 THEN ROUND((amount * 0.03)::numeric, 2)
-                WHEN (CURRENT_DATE - due_date) <= 30 THEN ROUND((amount * 0.05)::numeric, 2)
+                WHEN ($1::date - due_date) <= 15 THEN ROUND((amount * 0.03)::numeric, 2)
+                WHEN ($1::date - due_date) <= 30 THEN ROUND((amount * 0.05)::numeric, 2)
                 ELSE ROUND((amount * 0.10)::numeric, 2)
             END,
             status = 'overdue',
             updated_at = CURRENT_TIMESTAMP
             WHERE status = 'unpaid' AND paymongo_checkout_id IS NULL
-            AND due_date < CURRENT_DATE
+            AND due_date < $1::date AND (NOT $2::boolean OR billing_period_end IS NOT NULL)
             RETURNING id, late_fee
-        `);
+        `, [day, scheduledOnly]);
         return result.rows;
     }
 

@@ -84,7 +84,7 @@ const getTenantPayments = async (req, res) => {
  * Create a new payment invoice (Admin)
  * POST /api/v1/payments
  */
-const createPayment = async (req, res) => {
+const createInvoice = custom => async (req, res) => {
     try {
         const paymentData = { ...req.body };
 
@@ -102,33 +102,41 @@ const createPayment = async (req, res) => {
             !Number.isFinite(Date.parse(due)) || new Date(due).toISOString().slice(0, 10) !== due) {
             return res.status(400).json({ success: false, message: 'Enter a positive amount with at most two decimals and a valid due date.' });
         }
+        if (custom && paymentData.description != null && typeof paymentData.description !== 'string') {
+            return res.status(400).json({ success: false, message: 'Enter a text description for the custom bill.' });
+        }
         paymentData.amount = amount;
         paymentData.status = 'unpaid';
         paymentData.late_fee = 0;
         delete paymentData.payment_date;
 
-        const tenant = await Tenant.findById(paymentData.tenant_id);
-        if (!tenant) {
-            return res.status(404).json({
-                success: false,
-                message: 'Tenant not found.'
-            });
-        }
-
-        if (tenant.status !== 'active' || !tenant.stall_id ||
-            (paymentData.stall_id && paymentData.stall_id !== tenant.stall_id)) {
-            return res.status(400).json({ success: false, message: 'Billing requires an active lease for the specified stall.' });
-        }
-        paymentData.stall_id = tenant.stall_id;
-
-        const paymentId = await Payment.create(paymentData);
+        const { tenant, paymentId } = await require('../config/database').pool.withTransaction(async db => {
+            if (custom && ['billing_type', 'billing_period', 'billing_period_end', 'billing_period_partial'].some(
+                key => Object.hasOwn(paymentData, key))) {
+                throw Object.assign(new Error('Custom bills cannot specify a rental billing period.'), { status: 400 });
+            }
+            await db.query('SELECT id FROM tenants WHERE id = $1 FOR UPDATE', [paymentData.tenant_id]);
+            const tenant = await Tenant.findById(paymentData.tenant_id);
+            if (!tenant) throw Object.assign(new Error('Tenant not found.'), { status: 404 });
+            if (tenant.status !== 'active' || !tenant.stall_id ||
+                (paymentData.stall_id && paymentData.stall_id !== tenant.stall_id)) {
+                throw Object.assign(new Error('Billing requires an active lease for the specified stall.'), { status: 400 });
+            }
+            paymentData.stall_id = tenant.stall_id;
+            if (custom) {
+                return { tenant, paymentId: await Payment.createCustomBill(paymentData, req.userId, db) };
+            }
+            const scheduled = await db.query('SELECT 1 FROM lease_billing_schedules WHERE tenant_id=$1', [tenant.id]);
+            if (scheduled.rowCount) throw Object.assign(new Error('This invoice needs a verified, non-overlapping rental period.'), { status: 409 });
+            return { tenant, paymentId: await Payment.create(paymentData) };
+        });
         const payment = await Payment.findById(paymentId);
 
         // Notify tenant if linked to a user
         if (tenant.user_id) {
             await Notification.create({
                 user_id: tenant.user_id,
-                title: 'New Lease Billing Generated',
+                title: custom ? 'New custom bill issued' : 'New Lease Billing Generated',
                 message: `A new bill for ₱${Number(paymentData.amount).toLocaleString()} with due date ${paymentData.due_date} has been issued.`,
                 type: 'rent_due',
                 link: '/payments'
@@ -141,6 +149,9 @@ const createPayment = async (req, res) => {
             data: payment
         });
     } catch (error) {
+        if ([400, 404, 409].includes(error.status)) return res.status(error.status).json({ success: false, message: error.message });
+        if (error.code === '23514') return res.status(409).json({ success: false, message: 'This invoice does not meet the billing requirements.' });
+        if (custom && error.code === '42501') return res.status(403).json({ success: false, message: 'Custom bill creation is restricted to authorized staff.' });
         console.error('Create payment error:', error);
         res.status(500).json({
             success: false,
@@ -148,6 +159,9 @@ const createPayment = async (req, res) => {
         });
     }
 };
+
+const createPayment = createInvoice(false);
+const createCustomBill = createInvoice(true);
 
 /**
  * Update a payment
@@ -167,6 +181,10 @@ const updatePayment = async (req, res) => {
         }
 
         if(payment.status==='paid' || payment.paymongo_checkout_id) return res.status(409).json({success:false,message:'Paid invoices and invoices with online checkout cannot be edited.'});
+        if (payment.billing_period_partial && ((updateData.amount !== undefined && Number(updateData.amount) !== Number(payment.amount)) ||
+            (updateData.due_date !== undefined && updateData.due_date !== require('../services/billingCalendar').dateOnly(payment.due_date)))) {
+            return res.status(409).json({ success: false, message: 'The final monthly invoice uses the agreed rent and lease end date.' });
+        }
         const fields = ['amount', 'late_fee', 'due_date', 'description', 'status', 'payment_method', 'reference_number', 'proof_image'];
         if (Object.keys(updateData).some(key => !fields.includes(key)) ||
             ['amount', 'late_fee'].some(key => updateData[key] !== undefined &&
@@ -193,6 +211,7 @@ const updatePayment = async (req, res) => {
             data: updated
         });
     } catch (error) {
+        if (error.code === '23514') return res.status(409).json({ success:false, message:'A scheduled invoice keeps its agreed amount and verified period.' });
         console.error('Update payment error:', error);
         res.status(500).json({
             success: false,
@@ -516,9 +535,9 @@ const getStallsBillingOverview = async (req, res) => {
 
 const recordOfficePayment = async (req, res) => {
     try {
-        const { amount_received, receipt_number, expected_amount_cents } = req.body || {};
-        const payment = await Payment.recordOfficePayment(req.params.id, amount_received, receipt_number, req.userId, {
-            expectedAmountCents: expected_amount_cents
+        const { payment, reconciledOnline } = await require('../services/otcPayments').walkInCash(req.params.id, req.userId, req.body || {});
+        if (reconciledOnline) return res.status(409).json({
+            success: false, code: 'CASH_ALREADY_ONLINE', message: 'The online payment was verified and recorded. Do not accept cash.'
         });
         res.json({ success: true, message: 'Office payment recorded.', data: payment });
     } catch (error) {
@@ -535,6 +554,7 @@ module.exports = {
     getPayment,
     getTenantPayments,
     createPayment,
+    createCustomBill,
     updatePayment,
     createPaymongoCheckout,
     verifyPaymongoPayment,

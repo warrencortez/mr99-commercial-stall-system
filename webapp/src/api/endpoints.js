@@ -31,6 +31,9 @@ export const stallAPI = {
 // TENANT ENDPOINTS
 // ============================================
 export const tenantAPI = {
+    getContractHistory: id => api.get('/tenants/' + encodeURIComponent(id) + '/contract-documents'),
+    getContractDocument: (id, version) => api.get('/tenants/' + encodeURIComponent(id) + (version ? '/contract-documents/' + encodeURIComponent(version) : '/contract-document')),
+    uploadContractDocument: (id, form) => api.post('/tenants/' + encodeURIComponent(id) + '/contract-document', form, { headers: { 'Content-Type': 'multipart/form-data' } }),
     getAll: (params, signal) => api.get('/tenants', { params, signal }),
     getById: (id, signal) => api.get(`/tenants/${id}`, { signal }),
     create: (data) => api.post('/tenants', data),
@@ -62,6 +65,7 @@ export const paymentAPI = {
     getById: (id) => api.get(`/payments/${id}`),
     getByTenant: (tenantId, signal) => api.get(`/payments/tenant/${tenantId}`, { signal }),
     create: (data) => api.post('/payments', data),
+    createCustomBill: (data) => api.post('/payments/custom-bills', data),
     update: (id, data) => api.put(`/payments/${id}`, data),
     recordPayment: (id, formDataOrData) => {
         if (formDataOrData instanceof FormData) {

@@ -22,6 +22,7 @@ test('packaged startup enforces CSP and the proxy preserves headers and payloads
     const handle = createHandler({ renderer: path.join(__dirname, '../renderer'), supabaseOrigin,
         fetcher: async (url, options) => {
             requests.push({ url, options });
+            if (url.endsWith('/contract-documents/version')) return Response.json({ data: { url: supabaseOrigin + '/storage/v1/object/sign/private/fixture.pdf' } });
             if (url.endsWith('/redirect')) return new Response(null, { status: 302, headers: { Location: 'https://example.test' } });
             if (url.endsWith('/uploads/report.html')) return new Response('<script>alert(1)</script>', { headers: { 'content-type': 'text/html' } });
             return Response.json({ success: true });
@@ -45,4 +46,7 @@ test('packaged startup enforces CSP and the proxy preserves headers and payloads
     assert.equal(redirect.status, 502);
     assert.equal(requests[2].options.redirect, 'manual');
     assert.equal((await handle(new Request('mr99://foreign/api/v1/payments'))).status, 403);
+    const contract = await handle(new Request(appOrigin + '/api/v1/tenants/lease/contract-documents/version', { headers: { Authorization: 'Bearer fixture' } }));
+    assert.equal((await contract.json()).data.url, supabaseOrigin + '/storage/v1/object/sign/private/fixture.pdf');
+    assert.equal(requests.at(-1).options.headers.get('authorization'), 'Bearer fixture');
 });

@@ -17,6 +17,9 @@ async function review(id, status, notes, reviewerId) {
         if (status === 'approved') {
             const stall = application.stall_id && await Stall.findById(application.stall_id);
             if (!stall || stall.status !== 'available') fail(409, 'This stall is no longer available.');
+            if (!['daily','monthly'].includes(application.quoted_frequency) || !(Number(application.quoted_amount) > 0)) {
+                fail(409, 'The agreed application rate is missing. Reconcile the quote before approval.');
+            }
             const leases = await Tenant.findAll();
             if (leases.some(t => t.stall_id === stall.id && t.status === 'active')) fail(409, 'This stall already has an active lease.');
             const start = require('./billingCalendar').todayManila();
@@ -26,7 +29,7 @@ async function review(id, status, notes, reviewerId) {
             await Tenant.create({ user_id: application.user_id, stall_id: stall.id,
                 name: application.full_name, email: application.email, phone: application.phone,
                 business_name: application.business_name, business_type: application.business_type,
-                status: 'active', contract_start: start, contract_end: end });
+                status: 'active', application_id: application.id, contract_start: start, contract_end: end });
             await Stall.updateStatus(stall.id, 'occupied');
             const competing = (await Application.findAll()).filter(a => a.id !== id && a.stall_id === stall.id && a.status === 'pending');
             for (const other of competing) {

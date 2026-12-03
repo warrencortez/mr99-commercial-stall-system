@@ -125,12 +125,12 @@ test('OTC migration, API, concurrency, PayMongo races and reporting using dispos
     const Payment = load('models/Payment.js', { '../config/database': { pool }, '../services/cashAmounts': cashAmounts });
     const Notification = load('models/Notification.js', { '../config/database': { pool } });
     const common = { '../config/database': { pool }, '../models/Notification': Notification };
-    const otc = load('services/otcPayments.js', { ...common, 'node:crypto': { randomBytes }, '../models/Payment': Payment,
-        './paymongoService': provider, './billingCalendar': require('../src/services/billingCalendar'), './cashAmounts': cashAmounts });
     const settlement = load('services/paymentSettlement.js', { ...common, 'node:crypto': require('node:crypto'), './paymongoService': provider });
+    const otc = load('services/otcPayments.js', { ...common, 'node:crypto': { randomBytes }, '../models/Payment': Payment,
+        './paymongoService': provider, './billingCalendar': require('../src/services/billingCalendar'), './cashAmounts': cashAmounts, './paymentSettlement': settlement });
     const officeController = load('controllers/paymentController.js', {
         '../models/Payment': Payment, '../models/Tenant': {}, '../models/Stall': {},
-        '../models/Notification': Notification, '../services/paymongoService': provider, '../services/uploadStorage': {}
+        '../models/Notification': Notification, '../services/paymongoService': provider, '../services/uploadStorage': {}, '../services/otcPayments': otc
     });
     const accountTotals = () => Payment.getTenantSummary(tenant);
     const create = id => otc.tenantRequest(id, owner, 'create');
@@ -147,6 +147,7 @@ test('OTC migration, API, concurrency, PayMongo races and reporting using dispos
         assert.equal(requests[1].reference, reference);
         const tenantController = load('controllers/tenantController.js', {
             '../config/database': { pool },
+            '../services/billingCalendar': require('../src/services/billingCalendar'),
             '../models/Tenant': { findById: async () => ({ stall_id: stall }), delete: async id => (await pool.query('DELETE FROM tenants WHERE id=$1', [id])).rowCount > 0 },
             '../models/Stall': { updateStatus: (id, status) => pool.query('UPDATE stalls SET status=$2 WHERE id=$1', [id, status]) }
         });
@@ -307,6 +308,36 @@ test('OTC migration, API, concurrency, PayMongo races and reporting using dispos
         const historical = await invoice();
         await pg.query("UPDATE payments SET status='paid',payment_method='cash_office' WHERE id=$1", [historical]);
         assert.equal((await Payment.findById(historical)).change_given_cents, null);
+    });
+
+    await t.test('walk-in resolves only terminal online checkouts and reconciles provider-confirmed payments', async () => {
+        const input = { amount_received: '1200', receipt_number: 'WALKIN-01', expected_amount_cents: 105000 };
+        const activeId = await invoice('cs_walkin_active');
+        sessions.set('cs_walkin_active', session('cs_walkin_active', activeId, 'unpaid'));
+        const result = await otc.walkInCash(activeId, admin, input);
+        assert.equal(result.payment.payment_method, 'cash_office');
+        assert.equal(Number(result.payment.change_given_cents), 15000);
+        await assert.rejects(otc.walkInCash(activeId, admin, input), { status: 409 });
+        const processingId = await invoice('cs_walkin_processing');
+        sessions.set('cs_walkin_processing', session('cs_walkin_processing', processingId, 'processing'));
+        await assert.rejects(otc.walkInCash(processingId, admin, input), { status: 409 });
+        const missingId = await invoice('cs_walkin_missing');
+        await assert.rejects(otc.walkInCash(missingId, admin, input), { status: 409 });
+        const paidId = await invoice('cs_walkin_paid');
+        sessions.set('cs_walkin_paid', session('cs_walkin_paid', paidId, 'paid'));
+        assert.equal((await otc.walkInCash(paidId, admin, input)).reconciledOnline, true);
+        assert.equal((await Payment.findById(paidId)).payment_method, 'paymongo_online');
+    });
+
+    await t.test('a provider-confirmed event cannot revive a refunded or voided invoice', async () => {
+        for (const status of ['refunded', 'voided']) {
+            const checkout = 'cs_terminal_' + status;
+            const id = await invoice(checkout);
+            await pg.query('UPDATE payments SET status=$1 WHERE id=$2', [status, id]);
+            sessions.set(checkout, session(checkout, id, 'paid'));
+            await assert.rejects(settlement.settleInvoice(id, checkout), { status: 409 });
+            assert.equal((await Payment.findById(id)).status, status);
+        }
     });
 
     await t.test('shared web UI scans a reference, confirms cash, prints a receipt and updates reports', { skip: !process.env.MR99_OTC_WEB_DIST }, async () => {

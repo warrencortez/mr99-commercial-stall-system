@@ -1,3 +1,4 @@
+import { notificationDestination } from '../../utils/notificationDestination';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
     View,
@@ -76,11 +77,9 @@ const NotificationsScreen = ({ navigation }) => {
             }
 
             // Route user to the relevant tab/screen with highlight parameters
-            if (notif.type?.includes('maintenance')) {
-                navigation.navigate('Main', {
-                    screen: 'Fix Hub',
-                    params: { highlightTicketId: notif.reference_id || null }
-                });
+            const destination = notificationDestination(notif);
+            if (destination) {
+                navigation.navigate('Main', destination);
             } else if ((notif.type === 'application_approved' || notif.type === 'application_status')) {
                 let stallId = null;
                 if (notif.link && notif.link.includes('stall_id=')) {
@@ -92,10 +91,6 @@ const NotificationsScreen = ({ navigation }) => {
                 });
             } else if (notif.type?.includes('stall')) {
                 navigation.navigate('Main', { screen: 'Stalls' });
-            } else if (notif.type?.includes('payment') || notif.type?.includes('rent') || notif.type?.includes('bill') || notif.type === 'rent_due') {
-                const receiptId = notif.type === 'payment_success' &&
-                    notif.link?.match(/^\/payments\?payment_id=([a-f0-9-]{36})$/i)?.[1];
-                navigation.navigate('Main', { screen: 'Billing', ...(receiptId && { params: { cashReceiptId: receiptId } }) });
             } else if (notif.type?.includes('application')) {
                 navigation.navigate('Main', { screen: 'Stalls' });
             }

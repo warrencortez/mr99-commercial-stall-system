@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
     View,
     Text,
@@ -19,229 +19,97 @@ const DashboardScreen = ({ navigation }) => {
     const { user } = useAuth();
     const { unreadCount, fetchNotifications } = useNotifications();
     const [announcements, setAnnouncements] = useState([]);
-    const [tenantProfile, setTenantProfile] = useState(null);
+    const [rentals, setRentals] = useState([]);
+    const [selectedRentalId, setSelectedRentalId] = useState(null);
+    const [carouselWidth, setCarouselWidth] = useState(0);
+    const carousel = useRef(null);
     const [myTickets, setMyTickets] = useState([]);
     const [loading, setLoading] = useState(true);
+    const [rentalError, setRentalError] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
-    // Total Amount Paid
-const [totalPaid, setTotalPaid] = useState(0);
-const [paymentTotalLoading, setPaymentTotalLoading] = useState(true);
-const [paymentTotalError, setPaymentTotalError] = useState(false);
-// Monthly Payment Summary
-const [selectedMonth, setSelectedMonth] = useState(
-    new Date().getMonth() + 1
-);
-
-const [selectedYear, setSelectedYear] = useState(
-    new Date().getFullYear()
-);
-
-const [monthlyPaid, setMonthlyPaid] = useState(0);
-const [monthlyPaidCount, setMonthlyPaidCount] = useState(0);
-const [monthlyLoading, setMonthlyLoading] = useState(true);
-const [monthlyError, setMonthlyError] = useState(false);
-
-    // Active refresh every time user switches to Home tab
-    useFocusEffect(
-        useCallback(() => {
-            loadDashboardData(true);
-            fetchNotifications(true);
-        }, [user?.email])
-    );
+    const manilaDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const [currentYear, currentMonth] = manilaDate.split('-').map(Number);
+    const [monthChoice, setMonthChoice] = useState(null);
+    const selectedMonth = monthChoice?.month ?? currentMonth;
+    const selectedYear = monthChoice?.year ?? currentYear;
+    const month = selectedYear + '-' + String(selectedMonth).padStart(2, '0');
+    const [summary, setSummary] = useState(null);
+    const [summaryError, setSummaryError] = useState(false);
+    const refresh = useRef(null);
+    const selectedIndex = Math.max(0, rentals.findIndex(lease => lease.id === selectedRentalId));
+    const monthlyLoading = summary?.month !== month && !summaryError;
+    const paymentTotalLoading = !summary && !summaryError;
+    const paymentTotalError = summaryError;
+    const monthlyError = summaryError;
+    const totalPaid = summary?.total_paid_cents / 100;
+    const monthlyPaid = summary?.monthly_paid_cents / 100;
+    const monthlyPaidCount = summary?.monthly_paid_count;
 
     useEffect(() => {
-        loadDashboardData();
+        if (carouselWidth > 0) carousel.current?.scrollTo({ x: selectedIndex * carouselWidth, animated: false });
+    }, [carouselWidth, selectedIndex]);
 
-        // Auto-poll every 2.5s so dashboard data reflects in real-time
-        const interval = setInterval(() => {
-            loadDashboardData(true);
-        }, 2500);
-
-        return () => clearInterval(interval);
-    }, []);
-
-   
-const loadDashboardData = async (isSilent = false) => {
-    try {
-        if (!isSilent) setLoading(true);
-
-        const [annRes, tenRes, mainRes] = await Promise.allSettled([
-            api.get('/announcements'),
-            api.get('/tenants'),
-            api.get('/maintenance')
-        ]);
-
-        // Announcements
-        if (
-            annRes.status === 'fulfilled' &&
-            annRes.value.data?.success
-        ) {
-            setAnnouncements(annRes.value.data.data || []);
-        }
-
-        // Tenant Profile
-        if (
-            tenRes.status === 'fulfilled' &&
-            tenRes.value.data?.success
-        ) {
-            const list = tenRes.value.data.data || [];
-
-            const current = list.find(
-                (t) =>
-                    t.user_id === user?.id &&
-                    t.status === 'active'
-            );
-
-            setTenantProfile(current || null);
-
-            // TOTAL AMOUNT PAID
-            if (current?.id) {
-                try {
-                    setPaymentTotalError(false);
-
-                    const summaryRes = await api.get(
-                        `/payments/tenant/${current.id}/summary`
-                    );
-
-                    if (!summaryRes.data?.success) {
-                        throw new Error('Payment summary failed');
-                    }
-
-                    const amount = Number(
-                        summaryRes.data.data?.total_paid
-                    );
-
-                    setTotalPaid(
-                        Number.isFinite(amount) ? amount : 0
-                    );
-
-                } catch (error) {
-                    console.error(
-                        'Total Amount Paid Error:',
-                        error
-                    );
-
-                    setPaymentTotalError(true);
-
-                } finally {
-                    setPaymentTotalLoading(false);
+    useFocusEffect(useCallback(() => {
+        if (!user?.id) return;
+        const controller = new AbortController();
+        let inFlight;
+        const load = () => {
+            if (inFlight) return inFlight;
+            const config = { signal: controller.signal };
+            inFlight = Promise.allSettled([
+                api.get('/announcements', config),
+                api.get('/tenants', config),
+                api.get('/maintenance', config),
+                api.get('/payments/my-summary', { ...config, params: { month } })
+            ]).then(([ann, leases, tickets, totals]) => {
+                if (controller.signal.aborted) return;
+                const payload = result => result.status === 'fulfilled' && result.value.data?.success ? result.value.data.data : null;
+                const owned = payload(leases);
+                const timestamp = new Date();
+                const current = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit' }).format(timestamp);
+                if (owned) {
+                    const active = owned.filter(lease => lease.user_id === user.id && lease.status === 'active' && lease.stall_id &&
+                        (!lease.contract_start || lease.contract_start.slice(0, 10) <= current) &&
+                        (!lease.contract_end || lease.contract_end.slice(0, 10) >= current));
+                    setRentals([...new Map(active.map(lease => [lease.id, lease])).values()]);
                 }
+                setRentalError(!owned);
+                if (payload(ann)) setAnnouncements(payload(ann));
+                if (payload(tickets)) setMyTickets(payload(tickets).filter(ticket => ticket.status !== 'completed'));
+                setSummaryError(!payload(totals));
+                if (payload(totals)) setSummary(payload(totals));
+                setLoading(false);
+            }).finally(() => { inFlight = null; });
+            return inFlight;
+        };
+        refresh.current = load;
+        setSummaryError(false);
+        void load();
+        const interval = setInterval(load, 60000);
+        return () => {
+            refresh.current = null;
+            controller.abort();
+            clearInterval(interval);
+        };
+    }, [user?.id, month]));
 
-            } else {
-                setTotalPaid(0);
-                setPaymentTotalError(false);
-                setPaymentTotalLoading(false);
-            }
-
-        } else {
-            setPaymentTotalError(true);
-            setPaymentTotalLoading(false);
-        }
-
-        // Maintenance Tickets
-        if (
-            mainRes.status === 'fulfilled' &&
-            mainRes.value.data?.success
-        ) {
-            const list = mainRes.value.data.data || [];
-
-            setMyTickets(
-                list.filter((t) => t.status !== 'completed')
-            );
-        }
-
-    } catch (error) {
-        console.error('Dashboard load error:', error);
-    } finally {
-        setLoading(false);
-        setRefreshing(false);
-    }
-};
-
-
-// Fetch Monthly Payment Summary
-useEffect(() => {
-    if (!tenantProfile?.id) {
-        setMonthlyPaid(0);
-        setMonthlyPaidCount(0);
-        setMonthlyLoading(false);
-        setMonthlyError(false);
-        return;
-    }
-
-    let isMounted = true;
-
-    const fetchMonthlyPayment = async () => {
-        try {
-            setMonthlyLoading(true);
-            setMonthlyError(false);
-
-            const response = await api.get(
-                `/payments/tenant/${tenantProfile.id}/monthly-summary`,
-                {
-                    params: {
-                        month: selectedMonth,
-                        year: selectedYear
-                    }
-                }
-            );
-
-            if (!response.data?.success) {
-                throw new Error('Monthly payment request failed.');
-            }
-
-            if (isMounted) {
-                const data = response.data.data || {};
-
-                setMonthlyPaid(
-                    Number(data.monthly_total_paid) || 0
-                );
-
-                setMonthlyPaidCount(
-                    Number(data.paid_count) || 0
-                );
-            }
-
-        } catch (error) {
-            console.error('Monthly Payment Error:', error);
-
-            if (isMounted) {
-                setMonthlyError(true);
-            }
-
-        } finally {
-            if (isMounted) {
-                setMonthlyLoading(false);
-            }
-        }
-    };
-
-    fetchMonthlyPayment();
-
-    return () => {
-        isMounted = false;
-    };
-
-}, [tenantProfile?.id, selectedMonth, selectedYear]);
-
-// Change selected month
-const changeSelectedMonth = (direction) => {
-    const newDate = new Date(
-        selectedYear,
-        selectedMonth - 1 + direction,
-        1
-    );
-
-    setSelectedMonth(newDate.getMonth() + 1);
-    setSelectedYear(newDate.getFullYear());
-};
-
-
-
-    const onRefresh = () => {
-        setRefreshing(true);
-        loadDashboardData();
+    useFocusEffect(useCallback(() => {
         fetchNotifications(true);
+    }, [fetchNotifications]));
+
+    const changeSelectedMonth = direction => {
+        const date = new Date(Date.UTC(selectedYear, selectedMonth - 1 + direction, 1));
+        const next = { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1 };
+        setMonthChoice(next.year === currentYear && next.month === currentMonth ? null : next);
+    };
+
+    const onRefresh = async () => {
+        setRefreshing(true);
+        try {
+            await Promise.all([refresh.current?.(), fetchNotifications(true)]);
+        } finally {
+            setRefreshing(false);
+        }
     };
 
     return (
@@ -288,42 +156,55 @@ const changeSelectedMonth = (direction) => {
                 </View>
             </View>
 
-            {/* 1. Hero Rent Status Card */}
-            <View style={styles.heroCard}>
-                <View style={styles.heroTop}>
-                    <View>
-                        <View style={styles.stallPill}>
-                            <Text style={styles.stallPillText}>
-                                {tenantProfile ? `Stall: ${tenantProfile.stall_number || 'Assigned'}` : 'Tenant Member'}
-                            </Text>
+            <View onLayout={event => setCarouselWidth(event.nativeEvent.layout.width)}>
+                <Text style={styles.totalPaidTitle}>My Rented Stalls ({rentals.length})</Text>
+                {rentalError && <Text style={styles.monthlyPaidError}>Unable to refresh your rentals.</Text>}
+                {!rentals.length ? (
+                    <View style={styles.heroCard}>
+                        <Text style={styles.heroBusinessName}>{loading ? 'Loading rentals?' : rentalError ? 'Rentals unavailable' : 'No active rented stalls'}</Text>
+                    </View>
+                ) : (
+                    <>
+                        <ScrollView horizontal pagingEnabled ref={carousel} showsHorizontalScrollIndicator={false}
+                            onMomentumScrollEnd={event => {
+                                if (!carouselWidth) return;
+                                const index = Math.round(event.nativeEvent.contentOffset.x / carouselWidth);
+                                setSelectedRentalId(rentals[index]?.id ?? rentals[0].id);
+                            }}>
+                            {rentals.map(lease => (
+                                <View key={lease.id} style={[styles.heroCard, { width: carouselWidth || undefined }]}>
+                                    <View style={styles.heroTop}>
+                                        <View style={{ flex: 1 }}>
+                                            <View style={styles.stallPill}><Text style={styles.stallPillText}>Stall: {lease.stall_number || 'Assigned'}</Text></View>
+                                            <Text style={styles.heroBusinessName}>{lease.business_name || user?.name}</Text>
+                                            <Text style={styles.heroLocation}>{lease.location || lease.stall_location || 'Commercial Complex'}</Text>
+                                        </View>
+                                        <View style={styles.heroIconBg}><Ionicons name="storefront" size={26} color="#fff" /></View>
+                                    </View>
+                                    <View style={styles.heroBottom}>
+                                        <View style={{ flex: 1 }}>
+                                            <Text style={styles.heroRentLabel}>{lease.rent_type === 'daily' ? 'Daily Lease Rent' : 'Monthly Lease Rent'}</Text>
+                                            <Text style={styles.heroRentAmount}>?{Number(lease.agreed_rent ?? (lease.rent_type === 'daily' ? lease.daily_rent : lease.monthly_rent) ?? 0).toLocaleString()}</Text>
+                                        </View>
+                                        <TouchableOpacity style={styles.heroPayBtn} onPress={() => navigation.navigate('Billing', { rentalId: lease.id })}>
+                                            <Ionicons name="card-outline" size={16} color={theme.colors.primary} />
+                                            <Text style={styles.heroPayBtnText}>Pay Online</Text>
+                                        </TouchableOpacity>
+                                    </View>
+                                </View>
+                            ))}
+                        </ScrollView>
+                        <View style={{ flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 5, marginBottom: 12 }}>
+                            {rentals.map((lease, index) => <TouchableOpacity key={lease.id} accessibilityRole="button"
+                                accessibilityLabel={'Show stall ' + (lease.stall_number || index + 1)}
+                                accessibilityState={{ selected: index === selectedIndex }}
+                                hitSlop={6}
+                                onPress={() => setSelectedRentalId(lease.id)}
+                                style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: index === selectedIndex ? theme.colors.primary : theme.colors.border }} />)}
+                            <Text style={styles.heroPosition}>{selectedIndex + 1} of {rentals.length}</Text>
                         </View>
-                        <Text style={styles.heroBusinessName}>
-                            {tenantProfile?.business_name || user?.name}
-                        </Text>
-                        <Text style={styles.heroLocation}>
-                            {tenantProfile?.stall_location || 'Commercial Complex'}
-                        </Text>
-                    </View>
-                    <View style={styles.heroIconBg}>
-                        <Ionicons name="storefront" size={26} color="#fff" />
-                    </View>
-                </View>
-
-                <View style={styles.heroBottom}>
-                    <View>
-                        <Text style={styles.heroRentLabel}>{tenantProfile?.rent_type === 'daily' ? 'Daily Lease Rent' : 'Monthly Lease Rent'}</Text>
-                        <Text style={styles.heroRentAmount}>
-                            ₱{Number((tenantProfile?.rent_type === 'daily' ? tenantProfile?.daily_rent : tenantProfile?.monthly_rent) || 0).toLocaleString()}
-                        </Text>
-                    </View>
-                    <TouchableOpacity
-                        style={styles.heroPayBtn}
-                        onPress={() => navigation.navigate('Billing')}
-                    >
-                        <Ionicons name="card-outline" size={16} color={theme.colors.primary} />
-                        <Text style={styles.heroPayBtnText}>Pay Online</Text>
-                    </TouchableOpacity>
-                </View>
+                    </>
+                )}
             </View>
 
             {/* 2. Quick Action Grid */}
@@ -353,6 +234,7 @@ const changeSelectedMonth = (direction) => {
 
     </View>
 
+    {!paymentTotalLoading && !paymentTotalError && <Text style={styles.monthlyPaidCount}>{summary.paid_count} settled transaction(s)</Text>}
     {paymentTotalLoading ? (
 
         <ActivityIndicator
@@ -430,15 +312,7 @@ const changeSelectedMonth = (direction) => {
         <TouchableOpacity
             style={styles.monthArrow}
             onPress={() => {
-                const now = new Date();
-
-                if (
-                    selectedYear < now.getFullYear() ||
-                    (
-                        selectedYear === now.getFullYear() &&
-                        selectedMonth < now.getMonth() + 1
-                    )
-                ) {
+                if (selectedYear < currentYear || (selectedYear === currentYear && selectedMonth < currentMonth)) {
                     changeSelectedMonth(1);
                 }
             }}
@@ -480,6 +354,12 @@ const changeSelectedMonth = (direction) => {
             <Text style={styles.monthlyPaidCount}>
                 {monthlyPaidCount} paid transaction(s)
             </Text>
+            <Text style={styles.monthlyPaidCount}>Outstanding balance: ?{(summary.outstanding_cents / 100).toLocaleString()}</Text>
+            {summary.stalls?.map(stall => (
+                <Text key={stall.stall_id || 'unassigned'} style={styles.monthlyPaidCount}>
+                    {stall.stall_number ? 'Stall ' + stall.stall_number : 'Unassigned stall'} ? Paid: ?{(stall.total_paid_cents / 100).toLocaleString()} ? This month: ?{(stall.monthly_paid_cents / 100).toLocaleString()} ? Outstanding: ?{(stall.outstanding_cents / 100).toLocaleString()}
+                </Text>
+            ))}
         </>
 
     )}
@@ -646,6 +526,7 @@ const styles = StyleSheet.create({
         fontWeight: 'bold',
         fontSize: 16
     },
+    heroPosition: { color: theme.colors.textMuted, fontSize: 12 },
     heroCard: {
         backgroundColor: theme.colors.primary,
         borderRadius: theme.borderRadius.lg,

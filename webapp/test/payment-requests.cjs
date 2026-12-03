@@ -246,6 +246,7 @@ test('StrictMode restores the session once and stall polling drops stale reads',
 
     await page.getByRole('link', { name: 'Billing & Payments' }).click();
     await page.waitForURL('**/payments');
+    await page.getByPlaceholder('Search by stall number or location zone...').waitFor({ state: 'detached' });
     const readsAfterNavigation = stallReads.length;
     await page.clock.fastForward(10000);
     assert.equal(stallReads.length, readsAfterNavigation);

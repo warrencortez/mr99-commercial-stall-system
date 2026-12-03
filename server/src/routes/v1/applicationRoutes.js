@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { requireBillingOpen } = require('../../services/billingMaintenance');
 const {
     getAllApplications,
     getApplication,
@@ -27,11 +28,11 @@ router.get('/:id', authenticate, getApplication);
 router.post('/', optionalAuth, createApplication);
 
 // Review application (Admin/Staff only)
-router.patch('/:id/review', authenticate, authorize('admin', 'staff'), reviewApplication);
+router.patch('/:id/review', authenticate, authorize('admin', 'staff'), requireBillingOpen, reviewApplication);
 
 router.patch('/:id/cancel', authenticate, authorize('tenant'), require('../../controllers/applicationController').cancelApplication);
 
 // Delete an application (Admin only)
-router.delete('/:id', authenticate, authorize('admin'), deleteApplication);
+router.delete('/:id', authenticate, authorize('admin'), requireBillingOpen, deleteApplication);
 
 module.exports = router;

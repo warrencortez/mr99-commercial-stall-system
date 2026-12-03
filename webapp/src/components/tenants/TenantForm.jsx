@@ -261,7 +261,7 @@ const TenantForm = () => {
                             </div>
 
                             <div className="col-md-4">
-                                <label className="form-label fw-semibold small text-muted">Account Status</label>
+                                <label className="form-label fw-semibold small text-muted">Lease Status</label>
                                 <select
                                     name="status"
                                     className="form-select"
@@ -270,7 +270,8 @@ const TenantForm = () => {
                                 >
                                     <option value="pending">Pending Approval</option>
                                     <option value="active">Active Occupant</option>
-                                    <option value="inactive">Inactive / Terminated</option>
+                                    <option value="inactive">Inactive</option>
+                                    <option value="terminated">Terminated</option>
                                 </select>
                             </div>
                         </div>

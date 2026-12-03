@@ -13,11 +13,11 @@ function confirmedPayment(invoice, session) {
         p.attributes.amount === expected && p.attributes.currency === 'PHP') || null;
 }
 
-async function settleInvoice(id, checkoutId, verifiedSession) {
+async function settleInvoice(id, checkoutId, verifiedSession, transaction) {
     // Verify using the provider API, never a redirect or client-supplied reference.
     const session = verifiedSession || await provider.retrieveCheckoutSession(checkoutId);
     if (!session) throw Object.assign(new Error('Payment provider verification unavailable. Please retry.'), {status:503});
-    return pool.withTransaction(async client => {
+    const settle = async client => {
         const invoice = (await client.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [id])).rows[0];
         if (!invoice) throw Object.assign(new Error('Invoice not found.'), {status:404});
         if (invoice.status === 'paid' && invoice.payment_method === 'cash_office') {
@@ -36,16 +36,22 @@ async function settleInvoice(id, checkoutId, verifiedSession) {
         }
         if (invoice.paymongo_checkout_id !== checkoutId) throw Object.assign(new Error('Checkout session does not match this invoice.'), {status:409});
         if (invoice.status === 'paid') return invoice;
+        if (!['unpaid', 'overdue'].includes(invoice.status)) {
+            throw Object.assign(new Error('This invoice is not eligible for online settlement.'), { status: 409 });
+        }
         const paid = confirmedPayment(invoice, session);
         if (!paid) throw Object.assign(new Error('Payment is not confirmed. Your bill remains outstanding.'), {status:409});
-        const result = await client.query(`UPDATE payments SET status='paid', payment_date=(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Manila')::date,
+        const paidAt = paid.attributes.paid_at;
+        const updatedDate = Number.isSafeInteger(paidAt) && paidAt > 0 && paidAt <= Date.now() / 1000 ? new Date(paidAt * 1000) : null;
+        const result = await client.query(`UPDATE payments SET status='paid', payment_date=(COALESCE($3::timestamptz, CURRENT_TIMESTAMP) AT TIME ZONE 'Asia/Manila')::date,
             payment_method='paymongo_online', reference_number=$1, paymongo_payment_id=$1, updated_at=CURRENT_TIMESTAMP
-            WHERE id=$2 AND status<>'paid' RETURNING *`, [paid.id, id]);
+            WHERE id=$2 AND status<>'paid' RETURNING *`, [paid.id, id, updatedDate]);
         const tenant = (await client.query('SELECT user_id FROM tenants WHERE id = $1', [invoice.tenant_id])).rows[0];
         if (tenant?.user_id) await Notification.create({user_id:tenant.user_id, title:'Payment confirmed',
-            message:`Your rent payment of PHP ${(Number(invoice.amount)+Number(invoice.late_fee||0)).toFixed(2)} was confirmed by PayMongo.`, type:'payment_success', link:'/payments'});
+            message:`Your rent payment of PHP ${(Number(invoice.amount)+Number(invoice.late_fee||0)).toFixed(2)} was confirmed by PayMongo.`, type:'payment_success', link:'/payments?payment_id=' + id});
         return result.rows[0];
-    });
+    };
+    return transaction ? settle(transaction) : pool.withTransaction(settle);
 }
 
 function validSignature(raw, header, secret, live, now = Date.now()) {

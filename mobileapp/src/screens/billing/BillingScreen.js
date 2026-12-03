@@ -47,7 +47,10 @@ const BillingScreen = ({ navigation, route } = {}) => {
     const [loadError, setLoadError] = useState('');
     const [onlineStatus, setOnlineStatus] = useState({ready:false});
     const [payments, setPayments] = useState([]);
-    const [tenantProfile, setTenantProfile] = useState(null);
+    const [leases, setLeases] = useState([]);
+    const [stallFilter, setStallFilter] = useState(null);
+    const [rentalFilter, setRentalFilter] = useState(null);
+    const [stallMenuOpen, setStallMenuOpen] = useState(false);
     const [loading, setLoading] = useState(true);
     const [activeTab, setActiveTab] = useState('unpaid'); // 'unpaid', 'history', 'stalls_history'
     const [receiptMode, setReceiptMode] = useState(RECEIPT_MODES[0]);
@@ -64,6 +67,7 @@ const BillingScreen = ({ navigation, route } = {}) => {
     const startingOnline = useRef(false);
 
     // Digital Receipt Modal
+    const [contractHistory, setContractHistory] = useState(null);
     const [selectedReceipt, setSelectedReceipt] = useState(null);
     const [showReceiptModal, setShowReceiptModal] = useState(false);
     const [pendingReturnId, setPendingReturnId] = useState(null);
@@ -71,6 +75,29 @@ const BillingScreen = ({ navigation, route } = {}) => {
     const [checkingReturn, setCheckingReturn] = useState(false);
     const verifyingReturns = useRef(new Set());
     const receiptReturns = useRef(new Set());
+
+    async function loadContractHistory(id) {
+        setContractHistory({ id, loading: true });
+        try {
+            const { data } = await api.get('/tenants/' + encodeURIComponent(id) + '/contract-documents');
+            if (!data.success || !Array.isArray(data.data)) throw new Error('Contract history unavailable.');
+            setContractHistory(current => current?.id === id ? { id, documents: data.data } : current);
+        } catch (error) {
+            setContractHistory(current => current?.id === id ? { id, error: error.response?.data?.message || 'Unable to load contract history.' } : current);
+        }
+    }
+
+    async function viewContract(id, version) {
+        try {
+            const path = version ? '/contract-documents/' + encodeURIComponent(version) : '/contract-document';
+            const { data } = await api.get('/tenants/' + encodeURIComponent(id) + path);
+            const url = new URL(data.data.url);
+            if (url.protocol !== 'https:') throw new Error('Invalid document URL');
+            await WebBrowser.openBrowserAsync(url.href);
+        } catch (error) {
+            Alert.alert('Lease Contract', error.response?.data?.message || 'Unable to open the contract PDF. Tap the version again to request a fresh link.');
+        }
+    }
 
     async function generateOtc() {
         if (!selectedPayment || requestingOtc.current || startingOnline.current) return;
@@ -113,16 +140,50 @@ const BillingScreen = ({ navigation, route } = {}) => {
     }
 
     useEffect(() => {
-        const id = route?.params?.cashReceiptId;
+        if (!route?.params?.showLeases) return;
+        setRentalFilter(route.params.rentalId || null);
+        setStallFilter(null);
+        setActiveTab('stalls_history');
+        navigation?.setParams({ showLeases: undefined });
+    }, [route?.params?.showLeases]);
+
+    useEffect(() => {
+        const id = route?.params?.rentalId;
         if (!id) return;
-        navigation?.setParams({ cashReceiptId: undefined });
+        setRentalFilter(id);
+        setStallFilter(null);
+        setActiveTab(route.params.showLeases ? 'stalls_history' : 'unpaid');
+        navigation?.setParams({ rentalId: undefined });
+    }, [route?.params?.rentalId]);
+
+    useEffect(() => {
+        const id = route?.params?.billingInvoiceId;
+        if (!id) return;
+        navigation?.setParams({ billingInvoiceId: undefined });
+        setActiveTab('unpaid');
+        api.get('/payments/' + encodeURIComponent(id)).then(({ data }) => {
+            const invoice = data.data;
+            if (!data.success || !invoice) throw new Error('Invoice unavailable');
+            setRentalFilter(invoice.tenant_id);
+            if (invoice.status === 'paid') {
+                setActiveTab('history');
+                return openHistoryReceipt(invoice);
+            }
+            if (['unpaid', 'overdue'].includes(invoice.status)) handleOpenPayModal(invoice);
+        }).catch(() => Alert.alert('Invoice Unavailable', 'Open Active Bills to try again.'));
+    }, [route?.params?.billingInvoiceId]);
+
+    useEffect(() => {
+        const id = route?.params?.paymentReceiptId || route?.params?.cashReceiptId;
+        if (!id) return;
+        navigation?.setParams({ cashReceiptId: undefined, paymentReceiptId: undefined });
         setActiveTab('history');
         api.get(`/payments/${encodeURIComponent(id)}`).then(({ data }) => {
-            if (data.data?.status !== 'paid' || data.data.payment_method !== 'cash_office') throw new Error('Receipt unavailable');
+            if (data.data?.status !== 'paid') throw new Error('Receipt unavailable');
             openHistoryReceipt(data.data);
         }).catch(() => Alert.alert('Receipt Unavailable', 'Open the Receipts tab to try again.'));
         loadBilling();
-    }, [route?.params?.cashReceiptId]);
+    }, [route?.params?.cashReceiptId, route?.params?.paymentReceiptId]);
 
     useEffect(() => {
         loadBilling(true);
@@ -145,11 +206,9 @@ const BillingScreen = ({ navigation, route } = {}) => {
             if (payRes.status === 'rejected') throw payRes.reason;
             setLoadError('');
             setOnlineStatus(onlineRes.status==='fulfilled' ? onlineRes.value.data.data : {ready:false,message:'Unable to check online payment availability. Please retry.'});
-            let myTenant = null;
             if (tenRes.status === 'fulfilled' && tenRes.value.data?.success) {
                 const list = tenRes.value.data.data || [];
-                myTenant = list.find((t) => t.user_id === user?.id && t.status === 'active');
-                setTenantProfile(myTenant || null);
+                setLeases(list.filter(lease => lease.user_id === user?.id));
             }
 
             if (payRes.status === 'fulfilled' && payRes.value.data?.success) {
@@ -301,8 +360,25 @@ const handlePaymongoGatewayCheckout = async () => {
 };
 
 
-    const unpaidInvoices = payments.filter((p) => p.status !== 'paid');
-    const paidInvoices = payments.filter((p) => p.status === 'paid');
+    const stallOptions = new Map();
+    for (const entry of [...leases, ...payments]) {
+        if (entry.stall_id && !stallOptions.has(entry.stall_id)) {
+            stallOptions.set(entry.stall_id, entry.stall_number || 'Assigned stall');
+        }
+    }
+    const requestedLease = leases.find(lease => lease.id === rentalFilter) ||
+        payments.find(payment => payment.tenant_id === rentalFilter);
+    const selectedStall = rentalFilter ? requestedLease?.stall_id : stallFilter;
+    const scopedPayments = payments.filter(payment => rentalFilter ? payment.tenant_id === rentalFilter :
+        !stallFilter || payment.stall_id === stallFilter);
+    const scopedLeases = leases.filter(lease => rentalFilter ? lease.id === rentalFilter :
+        !stallFilter || lease.stall_id === stallFilter);
+    const payableStatuses = ['unpaid', 'overdue', 'pending_verification'];
+    const outstanding = scopedPayments.reduce((total, invoice) => payableStatuses.includes(invoice.status) ?
+        total + Math.round(Number(invoice.amount) * 100) + Math.round(Number(invoice.late_fee || 0) * 100) : total, 0);
+    const unpaidInvoices = scopedPayments.filter(payment => payableStatuses.includes(payment.status));
+    const paidInvoices = scopedPayments.filter(payment => payment.status === 'paid');
+    const totalReceipts = payments.filter(payment => payment.status === 'paid').length;
     const visibleReceipts = receiptMode.id === 'all' ? paidInvoices : paidInvoices.filter(({ payment_method }) => (
         receiptMode.id === 'cash' ? payment_method === 'cash_office' : ONLINE_RECEIPT_METHODS.has(payment_method)
     ));
@@ -321,7 +397,10 @@ const handlePaymongoGatewayCheckout = async () => {
             <View style={styles.invoiceTop}>
                 <View>
                     <Text style={styles.invoiceStall}>{item.stall_number || 'COMMERCIAL STALL'}</Text>
-                    <Text style={styles.invoiceDesc}>{item.description || 'Monthly Stall Rental Fee'}</Text>
+                    <Text style={styles.invoiceDesc}>{item.description || 'Stall Rental Fee'}</Text>
+                    {item.billing_period && <Text style={styles.invoiceDesc}>{item.billing_type} · Billing period {billingDate(item.billing_period)}{item.billing_period_end ? ' to ' + billingDate(item.billing_period_end) : ''}</Text>}
+                    <Text style={styles.invoiceDesc}>Rent {peso(item.amount)} ? Late fee {peso(item.late_fee)}</Text>
+                    {item.billing_period_partial && <Text style={styles.invoiceDesc}>Final partial period - full monthly rent</Text>}
                 </View>
                 <View style={[styles.unpaidPill, item.status === 'overdue' ? styles.overduePill : null]}>
                     <Text style={[styles.unpaidPillText, item.status === 'overdue' ? styles.overduePillText : null]}>
@@ -341,6 +420,7 @@ const handlePaymongoGatewayCheckout = async () => {
                 </View>
             </View>
 
+            {['unpaid', 'overdue'].includes(item.status) && <>
             <TouchableOpacity
                 style={styles.paymongoBtn}
                 onPress={() => handleOpenPayModal(item)}
@@ -351,6 +431,7 @@ const handlePaymongoGatewayCheckout = async () => {
             <Text style={styles.paymongoChannelsText}>
                 QR Ph: GCash, Maya, MariBank and participating banks or wallets
             </Text>
+            </>}
         </View>
     );
 
@@ -362,6 +443,7 @@ const handlePaymongoGatewayCheckout = async () => {
                     <View>
                         <Text style={styles.historyStall}>{item.stall_number || 'COMMERCIAL STALL'}</Text>
                         <Text style={styles.historyRef}>Ref: {item.reference_number || 'SETTLED'}</Text>
+                        <Text style={styles.historyRef}>{item.billing_period ? `Period ${billingDate(item.billing_period)} · ` : ''}Due {billingDate(item.due_date)}</Text>
                     </View>
                     <View style={styles.paidBadge}>
                         <Ionicons name="checkmark-circle" size={14} color="#059669" />
@@ -411,7 +493,7 @@ const handlePaymongoGatewayCheckout = async () => {
                     onPress={() => setActiveTab('history')}
                 >
                     <Text style={[styles.tabBtnText, activeTab === 'history' && styles.tabBtnTextActive]}>
-                        Receipts ({paidInvoices.length})
+                        Receipts ({totalReceipts})
                     </Text>
                 </TouchableOpacity>
 
@@ -427,6 +509,30 @@ const handlePaymongoGatewayCheckout = async () => {
                     </Text>
                 </TouchableOpacity>
             </View>
+
+            {!loading && (stallOptions.size > 0 || rentalFilter) && (
+                <View style={styles.receiptFilter}>
+                    <Text style={styles.receiptFilterLabel}>Stall</Text>
+                    <TouchableOpacity style={styles.receiptModeButton} accessibilityRole="button"
+                        accessibilityState={{ expanded: stallMenuOpen }} onPress={() => setStallMenuOpen(open => !open)}>
+                        <Ionicons name="storefront-outline" size={18} color={theme.colors.primary} />
+                        <Text style={styles.receiptModeText}>{stallOptions.get(selectedStall) || (rentalFilter ? 'Selected rental' : 'All Stalls')}</Text>
+                        <Ionicons name={stallMenuOpen ? 'chevron-up' : 'chevron-down'} size={18} color={theme.colors.textMuted} />
+                    </TouchableOpacity>
+                    {stallMenuOpen && (
+                        <ScrollView keyboardShouldPersistTaps="handled" style={[styles.receiptModeMenu, { maxHeight: 180 }]}>
+                            {[[null, 'All Stalls'], ...stallOptions].map(([id, label]) => (
+                                <TouchableOpacity key={id || 'all'} style={styles.receiptModeOption} accessibilityRole="radio"
+                                    accessibilityState={{ checked: id === selectedStall }}
+                                    onPress={() => { setStallFilter(id); setRentalFilter(null); setStallMenuOpen(false); }}>
+                                    <Text style={styles.receiptModeText}>{label}</Text>
+                                </TouchableOpacity>
+                            ))}
+                        </ScrollView>
+                    )}
+                    {activeTab === 'unpaid' && !loadError && <Text style={styles.receiptCount}>Outstanding balance: {peso(outstanding / 100)}</Text>}
+                </View>
+            )}
 
             {pendingReturnId && (
                 <View style={styles.returnPendingBox}>
@@ -516,35 +622,54 @@ const handlePaymongoGatewayCheckout = async () => {
                 />
             ) : (
                 <ScrollView contentContainerStyle={styles.listContainer}>
-                    <View style={styles.leaseCard}>
-                        <Text style={styles.leaseTitle}>Commercial Lease Agreement</Text>
-                        {tenantProfile ? (
+                    {scopedLeases.length === 0 && <Text style={styles.emptySub}>No Commercial Lease Agreement in this selection.</Text>}
+                    {scopedLeases.map(lease => (
+                        <View key={lease.id} style={styles.leaseCard}>
+                            <Text style={styles.leaseTitle}>Commercial Lease Agreement</Text>
                             <View style={styles.leaseDetails}>
                                 <View style={styles.leaseRow}>
                                     <Text style={styles.leaseLabel}>Assigned Space:</Text>
-                                    <Text style={styles.leaseVal}>{tenantProfile.stall_number}</Text>
+                                    <Text style={styles.leaseVal}>{lease.stall_number}</Text>
                                 </View>
                                 <View style={styles.leaseRow}>
                                     <Text style={styles.leaseLabel}>Business Entity:</Text>
-                                    <Text style={styles.leaseVal}>{tenantProfile.business_name}</Text>
+                                    <Text style={styles.leaseVal}>{lease.business_name}</Text>
                                 </View>
                                 <View style={styles.leaseRow}>
-                                    <Text style={styles.leaseLabel}>{tenantProfile.rent_type === 'daily' ? 'Daily Rent:' : 'Monthly Rent:'}</Text>
-                                    <Text style={styles.leaseValRate}>₱{Number((tenantProfile.rent_type === 'daily' ? tenantProfile.daily_rent : tenantProfile.monthly_rent)).toLocaleString()}</Text>
+                                    <Text style={styles.leaseLabel}>{lease.rent_type === 'daily' ? 'Daily Rent:' : 'Monthly Rent:'}</Text>
+                                    <Text style={styles.leaseValRate}>₱{Number((lease.agreed_rent ?? (lease.rent_type === 'daily' ? lease.daily_rent : lease.monthly_rent) ?? 0)).toLocaleString()}</Text>
                                 </View>
                                 <View style={styles.leaseRow}>
                                     <Text style={styles.leaseLabel}>Lease Period:</Text>
-                                    <Text style={styles.leaseVal}>{`${tenantProfile.contract_start ? new Date(tenantProfile.contract_start).toLocaleDateString() : 'Start not set'} - ${tenantProfile.contract_end ? new Date(tenantProfile.contract_end).toLocaleDateString() : 'Ongoing'}`}</Text>
+                                    <Text style={styles.leaseVal}>{`${lease.contract_start ? billingDate(lease.contract_start) : 'Start not set'} - ${lease.contract_end ? billingDate(lease.contract_end) : 'Ongoing'}`}</Text>
                                 </View>
                                 <View style={styles.leaseRow}>
-                                    <Text style={styles.leaseLabel}>Account Status:</Text>
-                                    <Text style={styles.leaseStatusPill}>{tenantProfile.status || 'Active'}</Text>
+                                    <Text style={styles.leaseLabel}>Lease Status:</Text>
+                                    <Text style={styles.leaseStatusPill}>{lease.status || 'Unknown'}</Text>
                                 </View>
+                                <TouchableOpacity accessibilityRole="button" style={styles.receiptBtn} onPress={() => viewContract(lease.id)}>
+                                    <Text style={styles.receiptBtnText}>View Current Contract</Text>
+                                </TouchableOpacity>
+                                <TouchableOpacity accessibilityRole="button" style={styles.receiptBtn} onPress={() => loadContractHistory(lease.id)}>
+                                    <Text style={styles.receiptBtnText}>Contract History</Text>
+                                </TouchableOpacity>
+                                {contractHistory?.id === lease.id && (
+                                    <View>
+                                        {contractHistory.loading && <ActivityIndicator color={theme.colors.primary} />}
+                                        {contractHistory.error && <Text style={styles.emptySub}>{contractHistory.error}</Text>}
+                                        {contractHistory.documents?.length === 0 && <Text style={styles.emptySub}>No contracts on file.</Text>}
+                                        {contractHistory.documents?.map(document => (
+                                            <TouchableOpacity key={document.id} accessibilityRole="button" style={styles.receiptBtn}
+                                                onPress={() => viewContract(lease.id, document.id)}>
+                                                <Text style={styles.receiptBtnText}>Version {document.version}{document.is_current ? ' - Current' : ''} - {billingDate(document.created_at)}</Text>
+                                            </TouchableOpacity>
+                                        ))}
+                                    </View>
+                                )}
+                                {lease.rent_type === 'monthly' && <Text style={styles.emptySub}>A partial final month is charged at the full monthly rate.</Text>}
                             </View>
-                        ) : (
-                            <Text style={styles.emptySub}>No active commercial stall assigned yet.</Text>
-                        )}
-                    </View>
+                        </View>
+                    ))}
                 </ScrollView>
             )}
 
@@ -569,7 +694,7 @@ const handlePaymongoGatewayCheckout = async () => {
                             </Text>
                         </View>
 
-                        <Text style={styles.payModalSub}>Billing period {billingDate(selectedPayment?.billing_period)} · Due {billingDate(selectedPayment?.due_date)}</Text>
+                        <Text style={styles.payModalSub}>{selectedPayment?.billing_period ? `Billing period ${billingDate(selectedPayment.billing_period)} · ` : ''}Due {billingDate(selectedPayment?.due_date)}</Text>
                         <Text style={styles.payModalSub}>Rental {peso(selectedPayment?.amount)} · Late fee {peso(selectedPayment?.late_fee)}</Text>
                         <View style={styles.methodCard}>
                             <Text style={styles.methodTitle}><Ionicons name="qr-code-outline" size={18} /> Online Payment</Text>
@@ -640,6 +765,10 @@ const handlePaymongoGatewayCheckout = async () => {
                                 <Text style={styles.receiptLabel}>Commercial Space:</Text>
                                 <Text style={styles.receiptVal}>{selectedReceipt?.stall_number || 'Assigned Stall'}</Text>
                             </View>
+                            {selectedReceipt?.description && <View style={styles.receiptRow}>
+                                <Text style={styles.receiptLabel}>Description:</Text>
+                                <Text style={styles.receiptVal}>{selectedReceipt.description}</Text>
+                            </View>}
                             <View style={styles.receiptRow}>
                                 <Text style={styles.receiptLabel}>Payment Mode:</Text>
                                 <Text style={styles.receiptVal}>
@@ -656,8 +785,8 @@ const handlePaymongoGatewayCheckout = async () => {
                             </View>
                             {selectedReceipt?.payment_method === 'cash_office' && [
                                 ['Receipt number', selectedReceipt.reference_number],
-                                ['Billing period', billingDate(selectedReceipt.billing_period)],
-                                ['Rental amount', peso(selectedReceipt.amount)],
+                                ['Billing period', selectedReceipt.billing_period && billingDate(selectedReceipt.billing_period)],
+                                ['Invoice amount', peso(selectedReceipt.amount)],
                                 ['Late fee', peso(selectedReceipt.late_fee)],
                                 ['Cash tendered', selectedReceipt.cash_received_cents != null ? peso(Number(selectedReceipt.cash_received_cents) / 100) : null],
                                 ['Change given', selectedReceipt.change_given_cents != null ? peso(Number(selectedReceipt.change_given_cents) / 100) : null],

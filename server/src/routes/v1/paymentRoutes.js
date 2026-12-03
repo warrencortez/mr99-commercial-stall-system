@@ -6,6 +6,7 @@ const {
     getPayment,
     getTenantPayments,
     createPayment,
+    createCustomBill,
     createPaymongoCheckout,
     verifyPaymongoPayment,
     updatePayment,
@@ -21,6 +22,7 @@ const {
     getStallsBillingOverview,
     deletePayment
 } = require('../../controllers/paymentController');
+const { requireBillingOpen, billingPaused } = require('../../services/billingMaintenance');
 const { authenticate, authorize } = require('../../middleware/auth');
 const upload = require('../../middleware/upload');
 const Tenant = require('../../models/Tenant');
@@ -47,10 +49,10 @@ router.use(authenticate);
 router.get('/otc-requests', authorize('admin'), otc.list);
 router.get('/otc-provider-conflicts', authorize('admin'), otc.conflicts);
 router.get('/otc-requests/:reference', authorize('admin'), otc.details);
-router.post('/otc-requests/:reference/prepare-cash', authorize('admin'), otc.prepare);
+router.post('/otc-requests/:reference/prepare-cash', authorize('admin'), requireBillingOpen, otc.prepare);
 router.post('/otc-requests/:reference/confirm', authorize('admin'), otc.confirm);
 router.get('/:id/otc-request', authorize('tenant'), otc.read);
-router.post('/:id/otc-request', authorize('tenant'), authRateLimiter, otc.create);
+router.post('/:id/otc-request', authorize('tenant'), requireBillingOpen, authRateLimiter, otc.create);
 router.post('/:id/otc-request/cancel', authorize('tenant'), authRateLimiter, otc.cancel);
 router.get('/online-status', (req,res) => {
     const provider=require('../../services/paymongoService');
@@ -75,23 +77,38 @@ router.get('/report', authorize('admin', 'staff'), getMonthlyReport);
 
 // Generate monthly bills (Admin only)
 router.get('/billing-status', authorize('admin'), async (req,res) => {
-    if (!(process.env.VERCEL || process.env.NETLIFY)) return res.json({success:true,data:require('../../services/recurringBilling').status});
+    if (!(process.env.VERCEL || process.env.NETLIFY)) return res.json({success:true,data:{ ...require('../../services/recurringBilling').status, paused: billingPaused() } });
     const { rows } = await require('../../config/database').pool.query("SELECT * FROM scheduled_job_runs WHERE name='maintenance'");
     const run = rows[0];
-    res.json({success:true,data:{running:false,lastSuccess:run?.last_success || null,lastCount:run?.details?.count || 0,
+    res.json({success:true,data:{running:false,paused:billingPaused(),lastSuccess:run?.last_success || null,lastCount:run?.details?.count || 0,
         lastError: !run ? 'Scheduled billing has not run yet. Configure the Supabase schedule.' :
             run.details?.skipped?.length ? 'Some lease schedules require review.' : null}});
 });
-router.post('/generate-bills', authorize('admin'), generateBills);
+router.post('/generate-bills', authorize('admin'), requireBillingOpen, generateBills);
 
 // Apply late fees (Admin only)
-router.post('/apply-late-fees', authorize('admin'), applyLateFees);
+router.post('/apply-late-fees', authorize('admin'), requireBillingOpen, applyLateFees);
 
 // Get all payments (Admin/Staff or Filtered)
+router.get('/my-summary', authorize('tenant'), async (req, res, next) => {
+    const { todayManila } = require('../../services/billingCalendar');
+    const { summarizePayments } = require('../../services/tenantPaymentSummary');
+    const month = req.query.month ?? todayManila().slice(0, 7);
+    if (typeof month !== 'string' || !/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month)) {
+        return res.status(400).json({ success: false, message: 'Use YYYY-MM for the payment month.' });
+    }
+    try {
+        const invoices = await Payment.findAll({ user_id: req.userId });
+        return res.json({ success: true, data: summarizePayments(invoices, month) });
+    } catch (error) {
+        return next(error);
+    }
+});
+
 router.get('/', getAllPayments);
 
 // PayMongo Checkout Session generation
-router.post('/:id/paymongo-checkout', requirePaymentOwner, createPaymongoCheckout);
+router.post('/:id/paymongo-checkout', requirePaymentOwner, requireBillingOpen, createPaymongoCheckout);
 
 // PayMongo Payment verification
 router.post('/:id/verify-paymongo', requirePaymentOwner, verifyPaymongoPayment);
@@ -188,17 +205,18 @@ router.get('/tenant/:tenantId/monthly-summary', async (req, res) => {
 router.get('/:id', requirePaymentOwner, getPayment);
 
 // Create a new payment (Admin/Staff only)
-router.post('/', authorize('admin', 'staff'), createPayment);
+router.post('/', authorize('admin', 'staff'), requireBillingOpen, createPayment);
+router.post('/custom-bills', authorize('admin', 'staff'), requireBillingOpen, createCustomBill);
 
 // Update a payment (Admin/Staff only)
-router.put('/:id', authorize('admin', 'staff'), updatePayment);
+router.put('/:id', authorize('admin', 'staff'), requireBillingOpen, updatePayment);
 
-router.post('/:id/office-payment', authorize('admin'), recordOfficePayment);
+router.post('/:id/office-payment', authorize('admin'), requireBillingOpen, recordOfficePayment);
 
 // Record payment or submit proof upload
 router.patch('/:id/record', requirePaymentOwner, requireManualPaymentReviewer, upload.single('proof_image'), recordPayment);
 
 // Delete a payment (Admin only)
-router.delete('/:id', authorize('admin'), deletePayment);
+router.delete('/:id', authorize('admin'), requireBillingOpen, deletePayment);
 
 module.exports = router;

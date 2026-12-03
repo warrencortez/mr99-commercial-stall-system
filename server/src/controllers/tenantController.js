@@ -2,6 +2,10 @@ const Tenant = require('../models/Tenant');
 const Stall = require('../models/Stall');
 const { pool } = require('../config/database');
 
+const { dateOnly, validDate, todayManila } = require('../services/billingCalendar');
+const abort = (status, message) => { throw Object.assign(new Error(message), { status }); };
+
+
 /**
  * Get all tenants
  * GET /api/v1/tenants
@@ -9,8 +13,7 @@ const { pool } = require('../config/database');
 const getAllTenants = async (req, res) => {
     try {
         const { status, stall_id, search } = req.query;
-        const rows = await Tenant.findAll({ status, stall_id, search });
-        const tenants = req.userRole === 'tenant' ? rows.filter(t => t.user_id === req.userId) : rows;
+        const tenants = await Tenant.findAll({ status, stall_id, search, user_id: req.userRole === 'tenant' ? req.userId : undefined });
         
         res.status(200).json({
             success: true,
@@ -63,177 +66,115 @@ const getTenant = async (req, res) => {
  * Create a new tenant
  * POST /api/v1/tenants
  */
+function validateLeaseDates(lease, activating) {
+    const start = lease.contract_start && dateOnly(lease.contract_start);
+    const end = lease.contract_end && dateOnly(lease.contract_end);
+    if ((start && !validDate(start)) || (end && !validDate(end)) || (start && end && end < start)) {
+        abort(400, 'Enter valid contract dates in chronological order.');
+    }
+    if (activating && end && end < todayManila()) abort(409, 'Extend the contract end date before reactivating this lease.');
+}
+
+async function refreshStall(id) {
+    if (!id) return;
+    const stall = await Stall.findById(id);
+    if (!stall || !['available', 'occupied'].includes(stall.status)) return;
+    const activeLease = await Tenant.findByStallId(id);
+    await Stall.updateStatus(id, activeLease ? 'occupied' : 'available');
+}
+
+async function lockStalls(db, ...ids) {
+    for (const id of [...new Set(ids.filter(Boolean))].sort()) {
+        await db.query('SELECT id FROM stalls WHERE id = $1 FOR UPDATE', [id]);
+    }
+}
+
+async function updateLease(id, input) {
+    return pool.withTransaction(async db => {
+        const initial = await Tenant.findById(id);
+        if (!initial) abort(404, 'Tenant not found.');
+        await lockStalls(db, initial.stall_id, input.stall_id);
+        await db.query('SELECT id FROM tenants WHERE id = $1 FOR UPDATE', [id]);
+        const lease = await Tenant.findById(id);
+        if (!lease || initial.stall_id !== lease.stall_id) abort(409, 'The lease changed. Reload and try again.');
+        if ((Object.hasOwn(input, 'user_id') && input.user_id !== lease.user_id) ||
+            (Object.hasOwn(input, 'stall_id') && input.stall_id === null && lease.stall_id)) {
+            abort(409, 'The rental owner and historical stall cannot be cleared or reassigned.');
+        }
+        const updates = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== '' && value != null));
+        const next = { ...lease, ...updates };
+        const reopening = (updates.contract_end && dateOnly(updates.contract_end) !== dateOnly(lease.contract_end)) ||
+            (next.status === 'active' && lease.status !== 'active');
+        if (reopening && (lease.status === 'terminated' || (lease.contract_end && dateOnly(lease.contract_end) < todayManila()))) {
+            abort(409, 'Create a new rental agreement for an expired or terminated term.');
+        }
+        validateLeaseDates(next, next.status === 'active' && lease.status !== 'active');
+        if (updates.stall_id && updates.stall_id !== lease.stall_id && lease.stall_id && (lease.contract_start || lease.status === 'active')) {
+            abort(409, 'End this lease and create a separate agreement for the new stall.');
+        }
+        if (next.stall_id && (next.stall_id !== lease.stall_id || (next.status === 'active' && lease.status !== 'active'))) {
+            const stall = await Stall.findById(next.stall_id);
+            if (!stall) abort(404, 'Stall not found.');
+            const occupant = await Tenant.findByStallId(next.stall_id);
+            if (stall.status !== 'available' || (occupant && occupant.id !== id)) abort(409, 'This stall is not available.');
+        }
+        if (!await Tenant.update(id, updates)) abort(400, 'No valid tenant fields to update.');
+        await refreshStall(lease.stall_id);
+        if (next.stall_id !== lease.stall_id) await refreshStall(next.stall_id);
+        return Tenant.findById(id);
+    });
+}
+
+function leaseError(res, error) {
+    if (error.status) return res.status(error.status).json({ success: false, message: error.message });
+    if (error.code === '22P02' || error.code === '22007') return res.status(400).json({ success: false, message: 'Invalid rental, stall or date.' });
+    if (error.code === '23505') return res.status(409).json({ success: false, message: 'This stall already has an active lease.' });
+    if (error.code === '23514') return res.status(409).json({ success: false, message: 'The requested change conflicts with the existing rental agreement.' });
+    console.error('[Lease update]', error.code || error.name);
+    return res.status(500).json({ success: false, message: 'Failed to save the rental agreement.' });
+}
+
 const createTenant = async (req, res) => {
     try {
-        const tenantData = req.body;
-        
-        // Validate required fields
-        if (!tenantData.name) {
-            return res.status(400).json({
-                success: false,
-                message: 'Tenant name is required.'
-            });
-        }
-
-        // Check if stall is available if assigned
-        if (tenantData.stall_id) {
-            const stall = await Stall.findById(tenantData.stall_id);
-            if (!stall) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Stall not found.'
-                });
+        const input = req.body || {};
+        if (typeof input.name !== 'string' || !input.name.trim()) abort(400, 'Tenant name is required.');
+        const lease = { ...input, status: input.status || 'pending', stall_id: input.stall_id || null,
+            contract_start: input.contract_start || null, contract_end: input.contract_end || null, application_id: null };
+        validateLeaseDates(lease, lease.status === 'active');
+        const data = await pool.withTransaction(async db => {
+            if (lease.stall_id) {
+                await lockStalls(db, lease.stall_id);
+                const stall = await Stall.findById(lease.stall_id);
+                if (!stall) abort(404, 'Stall not found.');
+                if (stall.status !== 'available' || await Tenant.findByStallId(stall.id)) abort(409, 'This stall is not available.');
             }
-            if (stall.status !== 'available') {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Stall is not available. Current status: ' + stall.status
-                });
-            }
-        }
-
-        const tenantId = await Tenant.create(tenantData);
-        const tenant = await Tenant.findById(tenantId);
-
-        // If stall is assigned, update stall status
-        if (tenantData.stall_id) {
-            await Stall.updateStatus(tenantData.stall_id, 'occupied');
-        }
-
-        res.status(201).json({
-            success: true,
-            message: 'Tenant created successfully! ✅',
-            data: tenant
+            const id = await Tenant.create(lease);
+            await refreshStall(lease.stall_id);
+            return Tenant.findById(id);
         });
+        return res.status(201).json({ success: true, message: 'Tenant created successfully.', data });
     } catch (error) {
-        console.error('Create tenant error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to create tenant.'
-        });
+        return leaseError(res, error);
     }
 };
 
-/**
- * Update a tenant
- * PUT /api/v1/tenants/:id
- */
 const updateTenant = async (req, res) => {
     try {
-        const { id } = req.params;
-        const updateData = req.body;
-        
-        // Check if tenant exists
-        const tenant = await Tenant.findById(id);
-        if (!tenant) {
-            return res.status(404).json({
-                success: false,
-                message: 'Tenant not found.'
-            });
-        }
-
-        // If stall is being changed
-        if (updateData.stall_id && updateData.stall_id !== tenant.stall_id) {
-            // Check new stall availability
-            const stall = await Stall.findById(updateData.stall_id);
-            if (!stall) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'New stall not found.'
-                });
-            }
-            if (stall.status !== 'available') {
-                return res.status(400).json({
-                    success: false,
-                    message: 'New stall is not available.'
-                });
-            }
-
-            // Free up old stall
-            if (tenant.stall_id) {
-                await Stall.updateStatus(tenant.stall_id, 'available');
-            }
-            // Occupy new stall
-            await Stall.updateStatus(updateData.stall_id, 'occupied');
-        }
-
-        const updated = await Tenant.update(id, updateData);
-        if (!updated) {
-            return res.status(400).json({
-                success: false,
-                message: 'Failed to update tenant.'
-            });
-        }
-
-        const updatedTenant = await Tenant.findById(id);
-
-        res.status(200).json({
-            success: true,
-            message: 'Tenant updated successfully! ✅',
-            data: updatedTenant
-        });
+        const data = await updateLease(req.params.id, req.body || {});
+        return res.json({ success: true, message: 'Tenant updated successfully.', data });
     } catch (error) {
-        console.error('Update tenant error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to update tenant.'
-        });
+        return leaseError(res, error);
     }
 };
 
-/**
- * Update tenant status
- * PATCH /api/v1/tenants/:id/status
- */
 const updateTenantStatus = async (req, res) => {
     try {
-        const { id } = req.params;
-        const { status } = req.body;
-
-        // Validate status
-        const validStatuses = ['active', 'inactive', 'pending'];
-        if (!validStatuses.includes(status)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid status. Must be: active, inactive, or pending.'
-            });
-        }
-
-        // Check if tenant exists
-        const tenant = await Tenant.findById(id);
-        if (!tenant) {
-            return res.status(404).json({
-                success: false,
-                message: 'Tenant not found.'
-            });
-        }
-
-        // If tenant is being deactivated, free up their stall
-        if (status === 'inactive' && tenant.stall_id) {
-            await Stall.updateStatus(tenant.stall_id, 'available');
-        }
-
-        const updated = await Tenant.updateStatus(id, status);
-        if (!updated) {
-            return res.status(400).json({
-                success: false,
-                message: 'Failed to update tenant status.'
-            });
-        }
-
-        const updatedTenant = await Tenant.findById(id);
-
-        res.status(200).json({
-            success: true,
-            message: 'Tenant status updated successfully! ✅',
-            data: updatedTenant
-        });
+        const status = req.body?.status;
+        if (!['active', 'inactive', 'pending', 'terminated'].includes(status)) abort(400, 'Invalid lease status.');
+        const data = await updateLease(req.params.id, { status });
+        return res.json({ success: true, message: 'Lease status updated.', data });
     } catch (error) {
-        console.error('Update tenant status error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to update tenant status.'
-        });
+        return leaseError(res, error);
     }
 };
 
@@ -254,9 +195,10 @@ const deleteTenant = async (req, res) => {
             });
         }
 
-        const deleted = await pool.withTransaction(async () => {
+        const deleted = await pool.withTransaction(async db => {
+            await lockStalls(db, tenant.stall_id);
             const removed = await Tenant.delete(id);
-            if (removed && tenant.stall_id) await Stall.updateStatus(tenant.stall_id, 'available');
+            if (removed) await refreshStall(tenant.stall_id);
             return removed;
         });
         if (!deleted) {
@@ -271,7 +213,7 @@ const deleteTenant = async (req, res) => {
             message: 'Tenant deleted successfully! ✅'
         });
     } catch (error) {
-        if (['23503', '23001'].includes(error.code)) return res.status(409).json({ success: false, message: 'This tenant has related records and cannot be deleted.' });
+        if (['23503', '23001', '23514'].includes(error.code)) return res.status(409).json({ success: false, message: 'This tenant has related records and cannot be deleted.' });
         console.error('Delete tenant error:', error);
         res.status(500).json({
             success: false,
@@ -330,55 +272,11 @@ const getExpiringContracts = async (req, res) => {
  */
 const assignStall = async (req, res) => {
     try {
-        const { id } = req.params;
-        const { stall_id } = req.body;
-
-        // Check if tenant exists
-        const tenant = await Tenant.findById(id);
-        if (!tenant) {
-            return res.status(404).json({
-                success: false,
-                message: 'Tenant not found.'
-            });
-        }
-
-        // Check if stall exists and is available
-        const stall = await Stall.findById(stall_id);
-        if (!stall) {
-            return res.status(404).json({
-                success: false,
-                message: 'Stall not found.'
-            });
-        }
-        if (stall.status !== 'available') {
-            return res.status(400).json({
-                success: false,
-                message: 'Stall is not available.'
-            });
-        }
-
-        // If tenant already has a stall, free it
-        if (tenant.stall_id) {
-            await Stall.updateStatus(tenant.stall_id, 'available');
-        }
-
-        // Assign tenant to stall
-        await Tenant.assignStall(id, stall_id);
-        await Stall.updateStatus(stall_id, 'occupied');
-
-        const updatedTenant = await Tenant.findById(id);
-
-        res.status(200).json({
-            success: true,
-            message: 'Stall assigned successfully! ✅',
-            data: updatedTenant
-        });
+        if (typeof req.body?.stall_id !== 'string' || !req.body.stall_id) abort(400, 'Select a stall.');
+        const data = await updateLease(req.params.id, { stall_id: req.body.stall_id });
+        return res.json({ success: true, message: 'Stall assigned successfully.', data });
     } catch (error) {
-        console.error('Assign stall error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to assign stall to tenant.'
-        });
+        return leaseError(res, error);
     }
 };
 

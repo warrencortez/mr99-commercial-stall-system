@@ -92,6 +92,7 @@ const deleteUser = async (req, res) => {
             message: 'User account deleted successfully.'
         });
     } catch (error) {
+        if (error.code === '23514' || error.code === '23503') return res.status(409).json({ success: false, message: 'This account owns protected rental or contract history. Deactivate the account instead.' });
         console.error('Delete user error:', error);
         res.status(500).json({
             success: false,

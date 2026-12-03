@@ -70,3 +70,6 @@ test-results/
 /qa/full-system-audit/evidence/
 /qa/full-system-audit/TEST_CASES.csv
 /qa/full-system-audit/TEST_RESULTS.csv
+
+# Owner-specific production reconciliation SQL belongs in restricted storage.
+/server/scripts/reconcile-custom-bill-*.sql

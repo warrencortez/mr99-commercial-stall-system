@@ -13,6 +13,57 @@ const TenantProfile = () => {
     const [summary, setSummary] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
+    const [documentURL, setDocumentURL] = useState(null);
+    const [documentBusy, setDocumentBusy] = useState(false);
+    const [history, setHistory] = useState(null);
+    const [revision, setRevision] = useState('');
+
+    const loadHistory = async () => {
+        setDocumentBusy(true);
+        try {
+            const { data } = await tenantAPI.getContractHistory(id);
+            setHistory({ leaseId: id, versions: data.data });
+        } catch (failure) {
+            toast.error(failure.response?.data?.message || 'Unable to load contract history.');
+        } finally {
+            setDocumentBusy(false);
+        }
+    };
+
+    const loadDocument = async version => {
+        setDocumentBusy(true);
+        try {
+            const { data } = await tenantAPI.getContractDocument(id, version);
+            const url = new URL(data.data.url);
+            if (url.protocol !== 'https:') throw new Error('Invalid document URL');
+            setDocumentURL({ leaseId: id, url: url.href, expiresAt: Date.now() + (data.data.expires_in || 120) * 1000, version: data.data.version });
+        } catch (failure) {
+            toast.error(failure.response?.data?.message || 'Unable to access the contract PDF.');
+        } finally {
+            setDocumentBusy(false);
+        }
+    };
+
+    const uploadDocument = async event => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        const form = new FormData();
+        form.append('document', file);
+        if (revision.trim()) form.append('revision_reason', revision.trim());
+        setDocumentBusy(true);
+        try {
+            await tenantAPI.uploadContractDocument(id, form);
+            toast.success('Contract version saved.');
+            setRevision('');
+            setDocumentURL(null);
+            await loadHistory();
+        } catch (failure) {
+            toast.error(failure.response?.data?.message || 'Unable to save the contract PDF.');
+        } finally {
+            setDocumentBusy(false);
+        }
+    };
 
 
     useRefreshableRequest(useCallback(async (signal) => {
@@ -147,6 +198,41 @@ const TenantProfile = () => {
                                     <small className="text-muted d-block text-uppercase fw-semibold" style={{ fontSize: '0.7rem' }}>Line of Business</small>
                                     <p className="fw-semibold text-dark mb-0 text-capitalize mt-1">{tenant.business_type || 'General Merchandise'}</p>
                                 </div>
+                                <div className="d-flex align-items-center gap-2 flex-wrap my-2">
+                                    <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => loadDocument()} disabled={documentBusy}>
+                                        Get current contract
+                                    </button>
+                                    {documentURL?.leaseId === id && <a href={documentURL.url} target="_blank" rel="noreferrer" className="btn btn-sm btn-primary" onClick={event => {
+                                        if (Date.now() < documentURL.expiresAt) return;
+                                        event.preventDefault();
+                                        setDocumentURL(null);
+                                        toast.error('The link expired. Request a fresh contract link.');
+                                    }}>Open PDF{documentURL.version ? ' - v' + documentURL.version : ''}</a>}
+                                    <label className="btn btn-sm btn-outline-secondary mb-0">
+                                        Upload new contract version
+                                        <input disabled={documentBusy} type="file" className="visually-hidden" accept="application/pdf,.pdf" onChange={uploadDocument} />
+                                    </label>
+                                </div>
+                                <label className="form-label small">Revision reason (optional)
+                                    <input className="form-control form-control-sm" maxLength={500} value={revision} onChange={event => setRevision(event.target.value)} />
+                                </label>
+                                <button type="button" className="btn btn-sm btn-outline-primary ms-2" onClick={loadHistory} disabled={documentBusy}>Contract history</button>
+                                {history?.leaseId === id && (history.versions.length ? (
+                                    <ul className="list-group list-group-flush my-2">
+                                        {history.versions.map(version => (
+                                            <li className="list-group-item px-0" key={version.id}>
+                                                <button type="button" className="btn btn-link p-0" disabled={documentBusy} onClick={() => loadDocument(version.id)}>
+                                                    Get version {version.version}{version.is_current ? ' - Current' : ''}
+                                                </button>
+                                                <div className="small text-muted">{version.display_filename || 'Contract PDF'} - {new Date(version.created_at).toLocaleDateString('en-PH')}
+                                                    {version.size_bytes ? ' - ' + version.size_bytes.toLocaleString() + ' bytes' : ''}
+                                                </div>
+                                                {version.revision_reason && <div className="small">{version.revision_reason}</div>}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                ) : <p className="text-muted small">No contracts on file.</p>)}
+                                {tenant.rent_type === 'monthly' && <p className="small text-muted">A partial final month is charged at the full monthly rate.</p>}
                                 {tenant.contract_start && (
                                     <div className="col-md-6">
                                         <small className="text-muted d-block text-uppercase fw-semibold" style={{ fontSize: '0.7rem' }}>Contract Commenced</small>

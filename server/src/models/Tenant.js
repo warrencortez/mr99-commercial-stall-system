@@ -16,14 +16,15 @@ class Tenant {
             business_type,
             contract_start,
             contract_end,
-            status
+            status,
+            application_id
         } = tenantData;
 
         const result = await pool.query(
             `INSERT INTO tenants 
              (user_id, stall_id, name, email, phone, address, 
-              business_name, business_type, contract_start, contract_end, status) 
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) 
+              business_name, business_type, contract_start, contract_end, status, application_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              RETURNING id`,
             [
                 user_id || null,
@@ -36,7 +37,8 @@ class Tenant {
                 business_type,
                 contract_start,
                 contract_end,
-                status || 'pending'
+                status || 'pending',
+                application_id || null
             ]
         );
 
@@ -49,15 +51,21 @@ class Tenant {
     static async findAll(filters = {}) {
         let query = `
             SELECT t.*, 
-                   s.stall_number, s.location, s.monthly_rent, s.rent_type, s.daily_rent,
+                   s.stall_number, s.location, s.monthly_rent, COALESCE(schedule.frequency, s.rent_type) AS rent_type, s.daily_rent, schedule.amount AS agreed_rent,
                    u.name as user_name, u.email as user_email
             FROM tenants t
             LEFT JOIN stalls s ON t.stall_id = s.id
+            LEFT JOIN lease_billing_schedules schedule ON t.id = schedule.tenant_id
             LEFT JOIN users u ON t.user_id = u.id
             WHERE 1=1
         `;
         const values = [];
         let paramCount = 1;
+
+        if (filters.user_id !== undefined) {
+            query += ' AND t.user_id = $' + paramCount++;
+            values.push(filters.user_id);
+        }
 
         if (filters.status) {
             query += ` AND t.status = $${paramCount}`;
@@ -89,10 +97,11 @@ class Tenant {
     static async findById(id) {
         const result = await pool.query(
             `SELECT t.*, 
-                    s.stall_number, s.location, s.monthly_rent, s.rent_type, s.daily_rent, s.status as stall_status,
+                    s.stall_number, s.location, s.monthly_rent, COALESCE(schedule.frequency, s.rent_type) AS rent_type, s.daily_rent, schedule.amount AS agreed_rent, s.status as stall_status,
                     u.name as user_name, u.email as user_email, u.phone as user_phone
              FROM tenants t
              LEFT JOIN stalls s ON t.stall_id = s.id
+             LEFT JOIN lease_billing_schedules schedule ON t.id = schedule.tenant_id
              LEFT JOIN users u ON t.user_id = u.id
              WHERE t.id = $1`,
             [id]
@@ -106,10 +115,11 @@ class Tenant {
     static async findByUserId(userId) {
         const result = await pool.query(
             `SELECT t.*, 
-                    s.stall_number, s.location, s.monthly_rent, s.rent_type, s.daily_rent,
+                    s.stall_number, s.location, s.monthly_rent, COALESCE(schedule.frequency, s.rent_type) AS rent_type, s.daily_rent, schedule.amount AS agreed_rent,
                     u.name as user_name, u.email as user_email
              FROM tenants t
              LEFT JOIN stalls s ON t.stall_id = s.id
+             LEFT JOIN lease_billing_schedules schedule ON t.id = schedule.tenant_id
              LEFT JOIN users u ON t.user_id = u.id
              WHERE t.user_id = $1`,
             [userId]
@@ -224,6 +234,7 @@ class Tenant {
             `SELECT t.*, s.stall_number, s.location
              FROM tenants t
              LEFT JOIN stalls s ON t.stall_id = s.id
+             LEFT JOIN lease_billing_schedules schedule ON t.id = schedule.tenant_id
              WHERE t.status = 'active' 
                AND t.contract_end <= CURRENT_DATE + INTERVAL '${days} days'
                AND t.contract_end >= CURRENT_DATE

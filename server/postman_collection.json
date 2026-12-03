@@ -280,8 +280,8 @@
   "variable": [
     { "key": "baseUrl", "value": "http://localhost:5000/api/v1" },
     { "key": "token", "value": "" },
-    { "key": "stallId", "value": "cd6e83d1-9565-41a6-a517-1e5aadc0ca0b" },
-    { "key": "applicationId", "value": "b47518ab-6da3-4da2-811b-ba379a9603b8" },
-    { "key": "paymentId", "value": "516d9d61-a016-434e-ae52-697ab522cfc8" }
+    { "key": "stallId", "value": "" },
+    { "key": "applicationId", "value": "" },
+    { "key": "paymentId", "value": "" }
   ]
 }

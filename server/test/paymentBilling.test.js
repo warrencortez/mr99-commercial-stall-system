@@ -23,6 +23,7 @@ const Stall = load('models/Stall.js', { '../config/database': { pool } });
 let tenant, other, stall, invoice;
 const response = () => ({ statusCode: 200, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } });
 const controller = load('controllers/paymentController.js', {
+    '../config/database': { pool },
     '../models/Payment': Payment, '../models/Tenant': Tenant, '../models/Stall': Stall,
     '../models/Notification': { create: async () => {} }, '../services/paymongoService': {},
     '../services/uploadStorage': { signRecords: async records => records }
@@ -53,6 +54,7 @@ test('invoice routes deny unlinked and foreign accounts before upload or checkou
     load('routes/v1/paymentRoutes.js', {
         express: { Router: () => router }, '../../controllers/paymentController': controller,
         '../../middleware/auth': { authenticate() {}, authorize: (...roles) => roles },
+        '../../services/billingMaintenance': require('../src/services/billingMaintenance'),
         '../../controllers/otcPaymentController': {},
         '../../middleware/rateLimiter': { authRateLimiter() {} },
         '../../middleware/upload': { single: () => () => {} }, '../../models/Tenant': Tenant, '../../models/Payment': Payment

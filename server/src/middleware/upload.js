@@ -58,7 +58,7 @@ async function storeOnDisk(file, folder) {
     delete file.buffer;
 }
 
-function single(field) {
+function single(field, { memoryOnly = false } = {}) {
     const folder = uploadFolders[field];
     const parse = parseUpload.single(field);
     return (req, res, next) => {
@@ -74,7 +74,7 @@ function single(field) {
                 return next(uploadError(400, 'INVALID_ATTACHMENT', 'The attachment is empty, damaged, or does not match its file type. Choose a valid file and try again.'));
             }
             try {
-                if (!cloudStorage) await storeOnDisk(req.file, folder);
+                if (!cloudStorage && !memoryOnly) await storeOnDisk(req.file, folder);
             } catch (storageError) {
                 return next(storageError);
             }

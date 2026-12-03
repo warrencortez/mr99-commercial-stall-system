@@ -4,7 +4,7 @@ const Payment = require('../models/Payment');
 const Notification = require('../models/Notification');
 const provider = require('./paymongoService');
 const { todayManila, validDate } = require('./billingCalendar');
-const { invoiceCentavos: cents } = require('./cashAmounts');
+const { invoiceCentavos: cents, toCentavos } = require('./cashAmounts');
 
 const awaiting = 'awaiting_cash_payment';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -76,21 +76,74 @@ async function tenantRequest(id, user, action, expectedReference) {
     });
 }
 
-async function requireSafeCheckout(invoice, expire) {
+async function requireSafeCheckout(invoice, expire, reconcilePaid = false) {
     const id = invoice.paymongo_checkout_id;
     if (!id) return;
     if (!provider.modeAllowed()) fail(409, 'The online checkout cannot be verified in this payment environment. Do not accept cash.');
-    let session = await provider.retrieveCheckoutSession(id, 3500);
     const matches = value => value?.id === id && value.attributes?.metadata?.invoice_id === invoice.id &&
         value.attributes.livemode === provider.secretKey.startsWith('sk_live_') && Array.isArray(value.attributes.payments);
-    const unresolved = attrs => attrs.payments.some(p => !['failed','cancelled','canceled'].includes(p.attributes?.status));
-    if (!matches(session)) fail(409, 'The online checkout could not be verified. Do not accept cash.');
-    if (unresolved(session.attributes)) fail(409, 'An online payment is paid or still unresolved. Do not accept cash.');
-    if (expire && session.attributes.status === 'active') session = await provider.expireCheckoutSession(id);
-    if (!matches(session) || unresolved(session.attributes) || session.attributes.status !== 'expired' ||
-        !['cancelled','canceled'].includes(session.attributes.payment_intent?.attributes?.status)) {
+    const closed = ['expired', 'cancelled', 'canceled'];
+    const rejectedPayment = ['failed', 'cancelled', 'canceled'];
+
+    const checkPayments = session => {
+        if (!matches(session)) fail(409, 'The online checkout could not be verified. Do not accept cash.');
+        if (reconcilePaid && session.attributes.payments.some(p => p.attributes?.status === 'paid')) return session;
+        if (session.attributes.payments.some(p => !rejectedPayment.includes(p.attributes?.status))) {
+            fail(409, 'An online payment is paid or still unresolved. Do not accept cash.');
+        }
+    };
+
+    let session = await provider.retrieveCheckoutSession(id, 3500);
+    const paidSession = checkPayments(session);
+    if (paidSession) return paidSession;
+    if (expire && session.attributes.status === 'active') {
+        await provider.expireCheckoutSession(id);
+        session = await provider.retrieveCheckoutSession(id, 3500);
+        const settledAfterExpiration = checkPayments(session);
+        if (settledAfterExpiration) return settledAfterExpiration;
+    }
+    if (!closed.includes(session.attributes.status) ||
+        !['cancelled', 'canceled'].includes(session.attributes.payment_intent?.attributes?.status)) {
         fail(409, 'The online checkout is not confirmed closed. Do not accept cash.');
     }
+}
+
+async function walkInCash(id, adminId, input) {
+    return pool.withTransaction(async db => {
+        const invoice = await lockedInvoice(db, id);
+        requireOutstanding(invoice);
+        const active = await db.query("SELECT 1 FROM otc_payment_requests WHERE payment_id=$1 AND status='awaiting_cash_payment'", [id]);
+        if (active.rows.length) fail(409, 'This invoice has an active reference. Use Over-the-Counter Payments to confirm it.');
+        const { amount_received, receipt_number, expected_amount_cents } = input;
+        const payable = cents(invoice);
+        const received = toCentavos(amount_received);
+        if (expected_amount_cents !== undefined && (!Number.isSafeInteger(expected_amount_cents) || expected_amount_cents < 1)) {
+            fail(400, 'Enter a valid amount payable.');
+        }
+        if ((expected_amount_cents !== undefined && expected_amount_cents !== payable) ||
+            (expected_amount_cents === undefined && received > payable)) {
+            fail(409, 'The invoice amount changed. Review the current balance and confirm again.', 'CASH_AMOUNT_CHANGED');
+        }
+        if (!received || received < payable) fail(400, 'Enter enough cash to cover the full balance.');
+        if (typeof receipt_number !== 'string' || !receipt_number.trim() || receipt_number.trim().length > 100 ||
+            referencePattern.test(receipt_number.trim().toUpperCase())) fail(400, 'Enter a valid office receipt number.');
+        // The invoice lock is held through verification and the write. Online checkout creation,
+        // another cashier, and the webhook must acquire the same lock.
+        const paidSession = await requireSafeCheckout(invoice, true, true);
+        if (paidSession) {
+            await require('./paymentSettlement').settleInvoice(id, invoice.paymongo_checkout_id, paidSession, db);
+            return { reconciledOnline: true };
+        }
+        const payment = await Payment.recordOfficePayment(id, amount_received, receipt_number, adminId, {
+            checkedCheckout: invoice.paymongo_checkout_id, expectedAmountCents: expected_amount_cents, transaction: db
+        });
+        if (invoice.owner_id) await Notification.create({
+            user_id: invoice.owner_id, title: 'Cash payment confirmed', type: 'payment_success',
+            message: 'Your rent payment for stall ' + (payment.stall_number || 'rental') + ' was confirmed.',
+            link: '/payments?payment_id=' + payment.id
+        });
+        return { payment };
+    });
 }
 
 async function cash(ref, adminId, input, action) {
@@ -116,7 +169,7 @@ async function cash(ref, adminId, input, action) {
         }
         await requireSafeCheckout(invoice, false);
         const payment = await Payment.recordOfficePayment(invoice.id, input.amount_received, request.reference, adminId, {
-            otcRequest: true, checkedCheckout: invoice.paymongo_checkout_id, expectedAmountCents: input.expected_amount_cents
+            otcRequest: true, checkedCheckout: invoice.paymongo_checkout_id, expectedAmountCents: input.expected_amount_cents, transaction: db
         });
         const completed = await details(ref, db);
         if (invoice.owner_id) {
@@ -155,4 +208,4 @@ async function list(query = {}) {
     return { items: items.rows.map(withTotal), total: count.rows[0].total, page, pageSize: 20 };
 }
 
-module.exports = { tenantRequest, details, list, cash, requireSafeCheckout };
+module.exports = { tenantRequest, details, list, cash, walkInCash, requireSafeCheckout };

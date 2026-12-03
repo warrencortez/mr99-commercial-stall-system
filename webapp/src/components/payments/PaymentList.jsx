@@ -94,7 +94,7 @@ const PaymentList = () => {
         tenant_id: '',
         amount: '',
         due_date: new Date().toISOString().split('T')[0],
-        description: 'Monthly Lease Rental'
+        description: ''
     });
 
     // Initial load and auto-polling every 5 seconds
@@ -151,7 +151,7 @@ const PaymentList = () => {
     const openOfficePayment = async () => {
         try {
             const res = await paymentAPI.getAll();
-            setOfficeInvoices((res.data.data || []).filter(p => p.status !== 'paid'));
+            setOfficeInvoices((res.data.data || []).filter(p => ['unpaid', 'overdue'].includes(p.status)));
             setOfficeForm({ invoice_id: '', amount_received: '', receipt_number: '' });
             setShowOfficeModal(true);
         } catch (error) {
@@ -178,6 +178,10 @@ const PaymentList = () => {
         } catch (error) {
             if (isCanceledRequest(error)) return;
             toast.error(error.response?.data?.message || 'Payment could not be recorded.');
+            if (error.response?.data?.code === 'CASH_ALREADY_ONLINE') {
+                setShowOfficeModal(false);
+                await loadData(false);
+            }
             if (error.response?.data?.code === 'CASH_AMOUNT_CHANGED') {
                 const id = officeForm.invoice_id;
                 const latest = await paymentAPI.getById(id).then(({ data }) => data.data).catch(() => null);
@@ -244,7 +248,7 @@ const PaymentList = () => {
     const handleCreateBillSubmit = async (e) => {
         e.preventDefault();
         try {
-            const res = await paymentAPI.create(newBill);
+            const res = await paymentAPI.createCustomBill(newBill);
             if (res.data?.success) {
                 toast.success('Billing invoice issued successfully');
                 setShowCreateModal(false);
@@ -252,7 +256,7 @@ const PaymentList = () => {
                     tenant_id: '',
                     amount: '',
                     due_date: new Date().toISOString().split('T')[0],
-                    description: 'Monthly Lease Rental'
+                    description: ''
                 });
                 loadData(true);
             }
@@ -1004,6 +1008,8 @@ const PaymentList = () => {
                                         {selectedReceipt.otc && [
                                             ['Receipt number', selectedReceipt.reference_number],
                                             ['OTC payment reference', selectedReceipt.otc.reference],
+                                            ['Period end', selectedReceipt.billing_period_end],
+                                            ['Charge policy', selectedReceipt.billing_period_partial ? 'Full monthly rent for the final partial period' : null],
                                             ['Billing period', selectedReceipt.billing_period && new Date(selectedReceipt.billing_period).toLocaleDateString('en-PH', { timeZone: 'Asia/Manila' })],
                                             ['Received by', selectedReceipt.otc.confirmed_by_name]
                                         ].map(([label, value]) => <div className="col-6 mt-2" key={label}>
@@ -1208,7 +1214,7 @@ const PaymentList = () => {
                                         <input
                                             type="text"
                                             className="form-control"
-                                            placeholder="e.g. Monthly Lease Rental, Utility Charge"
+                                            placeholder="e.g. Utility charge or additional tenant fee"
                                             value={newBill.description}
                                             onChange={(e) => setNewBill({ ...newBill, description: e.target.value })}
                                         />

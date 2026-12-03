@@ -321,3 +321,70 @@ test('Electron admin portal rejects tenant login through its API proxy', {
     await page.getByRole('button', { name: 'Which stalls are available?' }).click();
     await page.getByRole('log').getByText('Assistant answer through Electron', { exact: false }).waitFor();
 });
+test('administrator contract history retains versions and renews expired download links', {
+    skip: !site || !playwright || !chrome, timeout: 30000
+}, async t => {
+    const { chromium } = require(playwright);
+    const browser = await chromium.launch({ executablePath: chrome });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8000);
+    let receivedUploads = 0;
+    let downloads = 0;
+    const created_at = '2026-12-01T00:00:00Z';
+    const versions = [
+        { id: 'v2', version: 2, is_current: true, display_filename: 'Amended.pdf', created_at },
+        { id: 'v1', version: 1, is_current: false, display_filename: 'Original.pdf', created_at }
+    ];
+    await page.addInitScript(() => {
+        localStorage.setItem('token', 'admin-token');
+        localStorage.setItem('user', JSON.stringify({id: 'admin', role: 'admin'}));
+    });
+    await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.origin === site) return route.continue();
+        if (url.origin !== deployment) return route.abort();
+        const headers = {
+            'access-control-allow-origin': site,
+            'access-control-allow-methods': 'GET, POST, OPTIONS',
+            'access-control-allow-headers': request.headers()['access-control-request-headers'] || '*'
+        };
+        if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+        const reply = data => route.fulfill({ headers, json: { success: true, data } });
+        const path = url.pathname.replace('/api/v1', '');
+        if (path === '/auth/me') return reply({ user: { id: 'admin', name: 'Fixture Admin', role: 'admin' } });
+        if (path === '/tenants/rental-fixture') return reply({ id: 'rental-fixture', name: 'Fixture Tenant', status: 'active', rent_type: 'monthly' });
+        if (path.endsWith('/contract-documents')) return reply(versions);
+        if (path.endsWith('/contract-documents/v1')) {
+            downloads++;
+            return reply({ url: 'https://fixture.supabase.co/storage/v1/object/sign/private/one.pdf', expires_in: downloads === 1 ? -1 : 120, version: 1 });
+        }
+        if (path.endsWith('/contract-document') && request.method() === 'POST') {
+            receivedUploads++;
+            assert.match(request.headers()['content-type'], /multipart\/form-data; boundary=/i);
+            assert.match(request.postData(), /Signed revision/);
+            versions[0].is_current = false;
+            versions.unshift({ id: 'v3', version: 3, is_current: true, display_filename: 'Updated.pdf', created_at });
+            return reply(versions[0]);
+        }
+        if (path.endsWith('/summary')) return reply({ total_paid: 0, total_balance: 0 });
+        return reply([]);
+    });
+    await page.goto(site + '/tenants/rental-fixture');
+    await page.getByRole('button', { name: 'Contract history' }).click();
+    await page.getByRole('button', { name: 'Get version 2 - Current' }).waitFor();
+    await page.getByRole('button', { name: 'Get version 1' }).click();
+    const link = page.getByRole('link', { name: /Open PDF/ });
+    await link.click();
+    await page.getByText('The link expired. Request a fresh contract link.').waitFor();
+    await page.getByRole('button', { name: 'Get version 1' }).click();
+    await link.waitFor();
+    assert.match(await link.getAttribute('href'), /^https:\/\/fixture\.supabase\.co\//);
+    await page.getByText('Revision reason (optional)').locator('input').fill('Signed revision');
+    await page.locator('input[type=file]').setInputFiles({ name: 'Updated.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7 fixture %%EOF') });
+    await page.getByRole('button', { name: 'Get version 3 - Current' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Get version 1' }).count(), 1);
+    assert.equal(receivedUploads, 1);
+    assert.equal(downloads, 2);
+});

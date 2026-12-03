@@ -12,26 +12,24 @@ import { useAuth } from '../../context/AuthContext';
 import api from '../../config/api';
 import { theme } from '../../styles/theme';
 
-const ProfileScreen = () => {
+const ProfileScreen = ({ navigation }) => {
     const { user, logout } = useAuth();
-    const [tenantProfile, setTenantProfile] = useState(null);
+    const [leases, setLeases] = useState([]);
+    const [leaseError, setLeaseError] = useState(false);
 
     useEffect(() => {
-        loadProfile();
-    }, []);
-
-    const loadProfile = async () => {
-        try {
-            const res = await api.get('/tenants');
-            if (res.data?.success) {
-                const list = res.data.data || [];
-                const current = list.find((t) => t.user_id === user?.id && t.status === 'active');
-                setTenantProfile(current || null);
-            }
-        } catch (error) {
-            console.error('Profile error:', error);
-        }
-    };
+        if (!user?.id) return;
+        const controller = new AbortController();
+        api.get('/tenants', { signal: controller.signal }).then(({ data }) => {
+            if (controller.signal.aborted) return;
+            if (!data?.success) throw new Error('Leases unavailable');
+            setLeases(data.data.filter(lease => lease.user_id === user.id));
+            setLeaseError(false);
+        }).catch(() => {
+            if (!controller.signal.aborted) setLeaseError(true);
+        });
+        return () => controller.abort();
+    }, [user?.id]);
 
     const handleSignOut = () => {
         Alert.alert('Sign Out', 'Are you sure you want to sign out of the tenant mobile app?', [
@@ -60,32 +58,29 @@ const ProfileScreen = () => {
                 </View>
             </View>
 
-            {/* Lease & Business Info */}
             <View style={styles.sectionCard}>
                 <View style={styles.sectionHeader}>
                     <Ionicons name="storefront-outline" size={18} color={theme.colors.primary} />
                     <Text style={styles.sectionTitle}>Lease & Business Information</Text>
                 </View>
-
-                <View style={styles.infoRow}>
-                    <Text style={styles.infoLabel}>Assigned Stall:</Text>
-                    <Text style={styles.infoVal}>{tenantProfile?.stall_number || 'N/A'}</Text>
-                </View>
-
-                <View style={styles.infoRow}>
-                    <Text style={styles.infoLabel}>Business Name:</Text>
-                    <Text style={styles.infoVal}>{tenantProfile?.business_name || 'Individual Merchant'}</Text>
-                </View>
-
                 <View style={styles.infoRow}>
                     <Text style={styles.infoLabel}>Mobile Contact:</Text>
-                    <Text style={styles.infoVal}>{tenantProfile?.phone || user?.phone || 'Not set'}</Text>
+                    <Text style={styles.infoVal}>{user?.phone || 'Not set'}</Text>
                 </View>
-
-                <View style={[styles.infoRow, { borderBottomWidth: 0 }]}>
-                    <Text style={styles.infoLabel}>{tenantProfile?.rent_type === 'daily' ? 'Daily Lease:' : 'Monthly Lease:'}</Text>
-                    <Text style={styles.infoValRate}>₱{Number((tenantProfile?.rent_type === 'daily' ? tenantProfile?.daily_rent : tenantProfile?.monthly_rent) || 0).toLocaleString()}</Text>
-                </View>
+                {leaseError && <Text style={styles.infoLabel}>Unable to load your lease agreements.</Text>}
+                {leases.map(lease => (
+                    <View key={lease.id} style={styles.infoRow}>
+                        <View style={{ flex: 1 }}>
+                            <Text style={styles.infoVal}>{lease.stall_number || 'Assigned stall'} ? {lease.business_name || 'Individual Merchant'}</Text>
+                            <Text style={styles.infoLabel}>{lease.status} ? {lease.rent_type === 'daily' ? 'Daily' : 'Monthly'}</Text>
+                            <Text style={styles.infoLabel}>{lease.contract_start?.slice(0, 10) || 'Start not set'} ? {lease.contract_end?.slice(0, 10) || 'Ongoing'}</Text>
+                        </View>
+                        <Text style={styles.infoValRate}>?{Number(lease.agreed_rent ?? (lease.rent_type === 'daily' ? lease.daily_rent : lease.monthly_rent) ?? 0).toLocaleString()}</Text>
+                    </View>
+                ))}
+                {leases.length > 0 && <TouchableOpacity accessibilityRole="button" onPress={() => navigation.navigate('Billing', { showLeases: true })}>
+                    <Text style={styles.infoVal}>View lease agreements</Text>
+                </TouchableOpacity>}
             </View>
 
             {/* Actions & Sign Out */}

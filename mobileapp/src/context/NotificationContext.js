@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import api from '../config/api';
+import { notificationDestination } from '../utils/notificationDestination';
 import { AppState } from 'react-native';
 import { useAuth } from './AuthContext';
 import playNotificationSound from '../utils/notificationSound';
@@ -16,7 +17,7 @@ export const NotificationProvider = ({ children }) => {
     const prevUnreadIdsRef = useRef(new Set());
     const isFirstLoadRef = useRef(true);
 
-    const fetchNotifications = async (isSilent = false) => {
+    const fetchNotifications = useCallback(async () => {
         if (!isAuthenticated) return;
 
         try {
@@ -57,7 +58,7 @@ export const NotificationProvider = ({ children }) => {
         } catch (error) {
             // silent network failure during background poll
         }
-    };
+    }, [isAuthenticated]);
 
     useEffect(() => {
         if (isAuthenticated) {
@@ -76,7 +77,7 @@ export const NotificationProvider = ({ children }) => {
             prevUnreadIdsRef.current = new Set();
             isFirstLoadRef.current = true;
         }
-    }, [isAuthenticated, user?.id]);
+    }, [isAuthenticated, user?.id, fetchNotifications]);
 
     const markAsRead = async (notifId) => {
         try {
@@ -110,15 +111,10 @@ export const NotificationProvider = ({ children }) => {
                 screen: 'Stalls',
                 params: { highlightStallId: stallId }
             });
-        } else if (notif.type?.includes('maintenance')) {
-            navigate('Main', {
-                screen: 'Fix Hub',
-                params: { highlightTicketId: notif.reference_id || null }
-            });
+        } else if (notificationDestination(notif)) {
+            navigate('Main', notificationDestination(notif));
         } else if (notif.type?.includes('stall')) {
             navigate('Main', { screen: 'Stalls' });
-        } else if (notif.type?.includes('payment') || notif.type?.includes('bill') || notif.type === 'rent_due') {
-            navigate('Main', { screen: 'Billing' });
         } else {
             navigate('Notifications');
         }

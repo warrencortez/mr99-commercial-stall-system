@@ -98,10 +98,12 @@ const MaintenanceScreen = ({ navigation, route }) => {
 
             if (tenRes.status === 'fulfilled' && tenRes.value.data?.success) {
                 const list = tenRes.value.data.data || [];
+                const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
                 const myTenancies = list.filter((t) =>
                     t.user_id === user?.id &&
-                    t.status === 'active' &&
-                    t.stall_id
+                    t.status === 'active' && t.stall_id &&
+                    (!t.contract_start || t.contract_start.slice(0, 10) <= today) &&
+                    (!t.contract_end || t.contract_end.slice(0, 10) >= today)
                 );
 
                 const rented = myTenancies.map((ten) => {
@@ -110,12 +112,12 @@ const MaintenanceScreen = ({ navigation, route }) => {
                         tenant_id: ten.id,
                         stall_id: ten.stall_id,
                         stall_number: stall.stall_number || ten.stall_number || `Stall #${ten.stall_id}`,
-                        location: stall.location || ten.stall_location || 'Commercial Complex'
+                        location: stall.location || ten.location || ten.stall_location || 'Commercial Complex'
                     };
                 });
 
                 setMyRentedStalls(rented);
-                setSelectedStallToReport(prev => rented.find(s => s.stall_id === prev?.stall_id) || rented[0] || null);
+                setSelectedStallToReport(prev => rented.length === 1 ? rented[0] : rented.find(s => s.tenant_id === prev?.tenant_id) || null);
             }
         } catch (error) {
             setLoadError('Unable to load maintenance. Please retry.');
@@ -166,7 +168,11 @@ const MaintenanceScreen = ({ navigation, route }) => {
             return;
         }
 
-        const targetStall = selectedStallToReport || myRentedStalls[0];
+        const targetStall = selectedStallToReport || (myRentedStalls.length === 1 ? myRentedStalls[0] : null);
+        if (!targetStall) {
+            Alert.alert('Select a Stall', 'Choose the rented stall that needs repair.');
+            return;
+        }
 
         if (!title.trim() || !description.trim()) {
             Alert.alert('Missing Details', 'Please enter a title and description for the repair.');
@@ -513,7 +519,7 @@ const MaintenanceScreen = ({ navigation, route }) => {
                             {myRentedStalls.length > 1 ? (
                                 <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 14 }}>
                                     {myRentedStalls.map((s) => {
-                                        const isSelected = selectedStallToReport?.stall_id === s.stall_id;
+                                        const isSelected = selectedStallToReport?.tenant_id === s.tenant_id;
                                         return (
                                             <TouchableOpacity
                                                 key={s.stall_id}

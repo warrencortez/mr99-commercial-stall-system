@@ -15,4 +15,13 @@ function initialDue(anchor,frequency,today) {
  const yesterday=new Date(today+'T00:00:00Z');yesterday.setUTCDate(yesterday.getUTCDate()-1);
  return nextDue(anchor,frequency,anchor>=today?anchor:yesterday.toISOString().slice(0,10));
 }
-module.exports={dateOnly,todayManila,validDate,nextDue,initialDue};
+function billingPeriod(anchor, frequency, cursor, leaseEnd, issueAtStart) {
+ if (!issueAtStart) return leaseEnd && cursor > leaseEnd ? null : { due: cursor, end: null };
+ if (cursor < anchor || (leaseEnd && cursor > leaseEnd)) return null;
+ if (frequency === 'daily') return { due: cursor, end: cursor };
+ if (leaseEnd && cursor >= leaseEnd) return null;
+ const boundary = nextDue(anchor, frequency, cursor);
+ const due = leaseEnd && leaseEnd < boundary ? leaseEnd : boundary;
+ return { due, end: due };
+}
+module.exports={dateOnly,todayManila,validDate,nextDue,initialDue,billingPeriod};

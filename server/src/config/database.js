@@ -387,6 +387,10 @@ const dbQuery = async (text, params = []) => {
             const t = memoryDB.tenants.find(x => x.id === params[0]);
             return { rows: t ? [t] : [], rowCount: t ? 1 : 0 };
         }
+        if (sql.includes('where t.stall_id =')) {
+            const t = memoryDB.tenants.find(x => x.stall_id === params[0] && x.status === 'active');
+            return { rows: t ? [t] : [], rowCount: t ? 1 : 0 };
+        }
         if (sql.includes('where t.user_id =') || sql.includes('where user_id =')) {
             const t = memoryDB.tenants.find(x => x.user_id === params[0]);
             return { rows: t ? [t] : [], rowCount: t ? 1 : 0 };
@@ -402,7 +406,12 @@ const dbQuery = async (text, params = []) => {
             const pending = memoryDB.tenants.filter(t => t.status === 'pending').length;
             return { rows: [{ total, active, inactive, pending }], rowCount: 1 };
         }
-        const rows = memoryDB.tenants.map(t => { const stall = memoryDB.stalls.find(s => s.id === t.stall_id); return { ...t, stall_number: stall?.stall_number, monthly_rent: stall?.monthly_rent, rent_type: stall?.rent_type, daily_rent: stall?.daily_rent, location: stall?.location }; });
+        const rows = memoryDB.tenants.filter(t => {
+            for (const match of sql.matchAll(/\bt\.(user_id|status|stall_id) = \$(\d+)/g)) {
+                if (t[match[1]] !== params[Number(match[2]) - 1]) return false;
+            }
+            return true;
+        }).map(t => { const stall = memoryDB.stalls.find(s => s.id === t.stall_id); return { ...t, stall_number: stall?.stall_number, monthly_rent: stall?.monthly_rent, rent_type: stall?.rent_type, daily_rent: stall?.daily_rent, location: stall?.location }; });
         return { rows, rowCount: rows.length };
     }
 
@@ -420,6 +429,7 @@ const dbQuery = async (text, params = []) => {
             contract_start: params[8],
             contract_end: params[9],
             status: params[10] || 'pending',
+            application_id: params[11] || null,
             created_at: new Date().toISOString()
         };
         memoryDB.tenants.unshift(newT);
@@ -430,8 +440,8 @@ const dbQuery = async (text, params = []) => {
         const id = params[params.length - 1];
         const t = memoryDB.tenants.find(x => x.id === id);
         if (t) {
-            if (sql.includes('status = $1')) {
-                t.status = params[0] || t.status;
+            for (const match of sql.matchAll(/\b(\w+) = \$(\d+)/g)) {
+                if (match[1] !== 'id') t[match[1]] = params[Number(match[2]) - 1];
             }
             return { rows: [t], rowCount: 1 };
         }
@@ -513,11 +523,12 @@ const dbQuery = async (text, params = []) => {
     }
 
     if (sql.startsWith('update payments')) {
-        const id = params[params.length - 1];
+        const invoiceParam = /where id\s*=\s*\$(\d+)/.exec(sql);
+        const id = invoiceParam ? params[Number(invoiceParam[1])-1] : undefined;
         const p = memoryDB.payments.find(x => x.id === id);
         if (p) {
             if (sql.includes("paymongo_payment_id=$1")) {
-                Object.assign(p,{status:'paid',payment_method:'paymongo_online',reference_number:params[0],paymongo_payment_id:params[0],payment_date:new Date().toISOString().slice(0,10)});
+                Object.assign(p,{status:'paid',payment_method:'paymongo_online',reference_number:params[0],paymongo_payment_id:params[0],payment_date:params[2] || new Date().toISOString().slice(0,10)});
                 return {rows:[p],rowCount:1};
             }
             if (sql.includes("payment_method = 'cash_office'")) {
@@ -585,9 +596,12 @@ const dbQuery = async (text, params = []) => {
     }
 
     if (sql.startsWith('insert into applications')) {
+        const stall = memoryDB.stalls.find(row => row.id === params[1]);
         const fields = ['user_id', 'stall_id', 'full_name', 'email', 'phone', 'business_name', 'business_type', 'notes', 'valid_id_url', 'business_permit_url'];
         const app = { id: createId(), status: 'pending', created_at: new Date().toISOString() };
         fields.forEach((field, i) => app[field] = params[i]);
+        app.quoted_frequency = stall?.rent_type || 'monthly';
+        app.quoted_amount = stall?.rent_type === 'daily' ? stall.daily_rent : stall?.monthly_rent;
         memoryDB.applications.push(app);
         return { rows: [{ id: app.id }], rowCount: 1 };
     }
@@ -723,6 +737,7 @@ const dbQuery = async (text, params = []) => {
 const safePool = {
     query: dbQuery,
     connect: async () => pool.connect(),
+    end: () => pool.end(),
     withTransaction: async work => {
         const existing = transactionContext.getStore();
         if (existing) {

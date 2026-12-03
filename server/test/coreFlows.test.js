@@ -171,6 +171,23 @@ test('provider failure never creates simulated checkout or simulated settlement'
     } finally { global.fetch = originalFetch; provider.secretKey = originalKey; provider.assertReady=originalReady; }
 });
 
+test('account-wide summaries ignore foreign selectors and include historical rentals', async () => {
+    const historic = await Tenant.create({ user_id: owner.user.id, name: 'Historical fixture', status: 'inactive' });
+    await Payment.create({ tenant_id: historic, stall_id: stall, amount: 70, due_date: '2026-10-30', status: 'unpaid' });
+    const summary = await request('/payments/my-summary?month=2026-10&user_id=' + other.user.id, owner.token);
+    const list = await request('/payments', owner.token);
+    const expected = list.body.data.filter(p => ['unpaid','overdue','pending_verification'].includes(p.status))
+        .reduce((sum, p) => sum + Math.round((Number(p.amount) + Number(p.late_fee || 0)) * 100), 0);
+    assert.equal(summary.status, 200);
+    assert.equal(summary.body.data.outstanding_cents, expected);
+    const foreign = await request('/payments/my-summary?month=2026-10', other.token);
+    const foreignList = await request('/payments', other.token);
+    assert.equal(foreign.body.data.outstanding_cents, foreignList.body.data.filter(p =>
+        ['unpaid','overdue','pending_verification'].includes(p.status)).reduce((sum, p) => sum + Math.round((Number(p.amount) + Number(p.late_fee || 0)) * 100), 0));
+    assert.equal((await request('/payments/my-summary?month=2026-13', owner.token)).status, 400);
+    assert.equal((await request('/payments/my-summary', admin)).status, 403);
+});
+
 test('invoice edits reject negative values, invalid dates, and ownership reassignment', async () => {
     for (const body of [{ amount: -1 }, { late_fee: -10 }, { due_date: '2026-02-30' }, { tenant_id: 'foreign' }]) {
         assert.equal((await request('/payments/' + invoice, admin, body, 'PUT')).status, 409);

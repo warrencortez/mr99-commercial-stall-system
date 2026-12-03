@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { requireBillingOpen } = require('../../services/billingMaintenance');
 const {
     getAllStalls,
     getStall,
@@ -33,15 +34,15 @@ router.get('/', authenticate, getAllStalls);
 router.get('/:id', authenticate, getStall);
 
 // Create a new stall (Admin only)
-router.post('/', authenticate, authorize('admin', 'staff'), createStall);
+router.post('/', authenticate, authorize('admin', 'staff'), requireBillingOpen, createStall);
 
 // Update a stall (Admin only)
-router.put('/:id', authenticate, authorize('admin', 'staff'), updateStall);
+router.put('/:id', authenticate, authorize('admin', 'staff'), requireBillingOpen, updateStall);
 
 // Update stall status (Admin only)
-router.patch('/:id/status', authenticate, authorize('admin', 'staff'), updateStallStatus);
+router.patch('/:id/status', authenticate, authorize('admin', 'staff'), requireBillingOpen, updateStallStatus);
 
 // Delete a stall (Admin only)
-router.delete('/:id', authenticate, authorize('admin'), deleteStall);
+router.delete('/:id', authenticate, authorize('admin'), requireBillingOpen, deleteStall);
 
 module.exports = router;

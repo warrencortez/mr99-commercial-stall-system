@@ -117,9 +117,9 @@ const ApplicationReview = () => {
                                     <small className="text-muted">{application.stall_location || 'Ground Floor'}</small>
                                 </div>
                                 <div className="col-md-6">
-                                    <small className="text-muted d-block text-uppercase fw-semibold" style={{ fontSize: '0.7rem' }}>Monthly Contract Rent</small>
+                                    <small className="text-muted d-block text-uppercase fw-semibold" style={{ fontSize: '0.7rem' }}>{application.quoted_frequency === 'daily' ? 'Quoted Daily Rent' : 'Quoted Monthly Rent'}</small>
                                     <p className="fw-bold text-success fs-5 mb-0 mt-1">
-                                        ₱{Number(application.monthly_rent || 0).toLocaleString()}
+                                        {application.quoted_amount != null ? '\u20b1' + Number(application.quoted_amount).toLocaleString('en-PH') : 'Quote requires reconciliation'}
                                     </p>
                                     <small className="text-muted">Space Size: {application.stall_size || '20 sqm'}</small>
                                 </div>
